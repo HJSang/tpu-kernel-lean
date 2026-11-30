@@ -7,6 +7,7 @@ import TpuKernelLean.Examples.BlockScaledMm
 import TpuKernelLean.Examples.GroupedScaledMm
 import TpuKernelLean.Examples.RouterTopk
 import TpuKernelLean.Examples.JaxbenchGemm
+import TpuKernelLean.Examples.JaxbenchMhc
 import TpuKernelLean.Tests.GroupedScaledMm
 
 /-!
@@ -813,6 +814,274 @@ theorem jaxbenchGemm_endToEnd (junk : ℕ → ℝ) :
     simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
     norm_num [jaxbenchGemmInitMem, Mem.read] at h
     exact h
+
+/-! ### 10. `JaxbenchMhc` -/
+
+section JaxbenchMhc
+
+open Examples.JaxbenchMhc
+
+private theorem sqrt_nine : Real.sqrt 9 = 3 := by
+  rw [show (9 : ℝ) = 3 ^ 2 by norm_num, Real.sqrt_sq (by norm_num)]
+
+private theorem mhc_exp_neg_log3 : Real.exp (-Real.log 3) = 1 / 3 := by
+  rw [Real.exp_neg, Real.exp_log (by norm_num)]
+  norm_num
+
+private theorem mhc_exp_log3 : Real.exp (Real.log 3) = 3 :=
+  Real.exp_log (by norm_num)
+
+/-- Dimensions for `jaxbenchMhc_endToEnd`: two token blocks (`paddedTokens = 2, tb = 1`),
+two residual streams (`hcMult = 2`), hidden size `2` (`hcHidden = 4`), and `hcMult3 = 3`. -/
+private def mhcDims : Dims where
+  paddedTokens := 2
+  tb := 1
+  hcMult := 2
+  hiddenSize := 2
+  hcMult3 := 3
+
+/-- Distinct buffer ids for all 9 inputs and 4 outputs of `JaxbenchMhc`. -/
+private def mhcBufs : Bufs where
+  xBuf := 0
+  resBuf := 1
+  postBuf := 2
+  combBuf := 3
+  fnHiBuf := 4
+  fnMidBuf := 5
+  fnLoBuf := 6
+  scBuf := 7
+  hbBuf := 8
+  newResBuf := 9
+  mixesBuf := 10
+  sqrsumBuf := 11
+  layerBuf := 12
+
+/-- Concrete asymmetric initial memory for `jaxbenchMhc_endToEnd` (`highestPrecision = true`,
+`rmsEps = 3/2`, `hcPreEps = 1/4`):
+- Token 0 produces `new_res = [1, 2, 3, 4]`, `sqrsum = 30` (`invRms = 1/3`), `mixes = [3, 0, 14]`,
+  `pre_mix = [1, 3/4]`, `layer2d = [13/4, 5]`.
+- Token 1 produces `new_res = [2, 1, -2, 1]`, `sqrsum = 10` (`invRms = 1/2`), `mixes = [-2, 2, 3]`,
+  `pre_mix = [1/2, 1]`, `layer2d = [-1, 3/2]`. -/
+private def mhcInitMem : Mem
+  -- x [2, 2]: [[1, 1], [1, -1]]
+  | 0, 0 => 1
+  | 0, 1 => 1
+  | 0, 2 => 1
+  | 0, 3 => -1
+  -- res [2, 4]: [[1, 2, 1, 1], [1, 1, 1, 2]]
+  | 1, 0 => 1
+  | 1, 1 => 2
+  | 1, 2 => 1
+  | 1, 3 => 1
+  | 1, 4 => 1
+  | 1, 5 => 1
+  | 1, 6 => 1
+  | 1, 7 => 2
+  -- post [2, 2]: [[2, 1], [2, -1]]
+  | 2, 0 => 2
+  | 2, 1 => 1
+  | 2, 2 => 2
+  | 2, 3 => -1
+  -- comb [2, 4]: [[1, 1, -2, 1], [-3, -2, 3, 1]]
+  | 3, 0 => 1
+  | 3, 1 => 1
+  | 3, 2 => -2
+  | 3, 3 => 1
+  | 3, 4 => -3
+  | 3, 5 => -2
+  | 3, 6 => 3
+  | 3, 7 => 1
+  -- fnHi [3, 4]: [[2, -3, 1, 0], [1, -2, 0, 1], [1, 0, 0, 1]]
+  | 4, 0 => 2
+  | 4, 1 => -3
+  | 4, 2 => 1
+  | 4, 4 => 1
+  | 4, 5 => -2
+  | 4, 7 => 1
+  | 4, 8 => 1
+  | 4, 11 => 1
+  -- fnMid [3, 4]: [[1, -2, 1, 0], [1, 0, 0, 0], [0, 1, 0, 1]]
+  | 5, 0 => 1
+  | 5, 1 => -2
+  | 5, 2 => 1
+  | 5, 4 => 1
+  | 5, 9 => 1
+  | 5, 11 => 1
+  -- fnLo [3, 4]: [[0, 0, 0, 1], [0, -1, 0, 0], [0, 0, 1, 0]]
+  | 6, 3 => 1
+  | 6, 5 => -1
+  | 6, 10 => 1
+  -- sc [1, 3]: [log 3, 99, -77]
+  | 7, 0 => Real.log 3
+  | 7, 1 => 99
+  | 7, 2 => -77
+  -- hb [1, 3]: [0, 0, 5]
+  | 8, 2 => 5
+  | _, _ => 0
+
+private def mhcG0 : Fin 4 → ℝ
+  | ⟨0, _⟩ => 1
+  | ⟨1, _⟩ => 2
+  | ⟨2, _⟩ => 3
+  | ⟨3, _⟩ => 4
+
+private def mhcG1 : Fin 4 → ℝ
+  | ⟨0, _⟩ => 2
+  | ⟨1, _⟩ => 1
+  | ⟨2, _⟩ => -2
+  | ⟨3, _⟩ => 1
+
+private theorem sum_fin_mhcMult (f : Fin mhcDims.hcMult → ℝ) :
+    (∑ i : Fin mhcDims.hcMult, f i) = f ⟨0, by decide⟩ + f ⟨1, by decide⟩ :=
+  Fin.sum_univ_two f
+
+private theorem sum_fin_mhcHidden (f : Fin mhcDims.hcHidden → ℝ) :
+    (∑ k : Fin mhcDims.hcHidden, f k) =
+      f ⟨0, by decide⟩ + f ⟨1, by decide⟩ + f ⟨2, by decide⟩ + f ⟨3, by decide⟩ :=
+  Fin.sum_univ_four f
+
+private theorem mhc_g0 :
+    mhcNewResRow MhcOps.exact mhcDims
+      (fun c : Fin mhcDims.hiddenSize => mhcInitMem.read 0 (0 * mhcDims.hiddenSize + c.val))
+      (fun k : Fin mhcDims.hcHidden => mhcInitMem.read 1 (0 * mhcDims.hcHidden + k.val))
+      (fun j : Fin mhcDims.hcMult => mhcInitMem.read 2 (0 * mhcDims.hcMult + j.val))
+      (fun k : Fin (mhcDims.hcMult * mhcDims.hcMult) =>
+        mhcInitMem.read 3 (0 * (mhcDims.hcMult * mhcDims.hcMult) + k.val)) =
+      mhcG0 := by
+  funext k
+  fin_cases k
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨0, by decide⟩ ⟨0, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims]
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨0, by decide⟩ ⟨1, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims]
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨1, by decide⟩ ⟨0, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims]
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨1, by decide⟩ ⟨1, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims]
+
+private theorem mhc_g1 :
+    mhcNewResRow MhcOps.exact mhcDims
+      (fun c : Fin mhcDims.hiddenSize => mhcInitMem.read 0 (1 * mhcDims.hiddenSize + c.val))
+      (fun k : Fin mhcDims.hcHidden => mhcInitMem.read 1 (1 * mhcDims.hcHidden + k.val))
+      (fun j : Fin mhcDims.hcMult => mhcInitMem.read 2 (1 * mhcDims.hcMult + j.val))
+      (fun k : Fin (mhcDims.hcMult * mhcDims.hcMult) =>
+        mhcInitMem.read 3 (1 * (mhcDims.hcMult * mhcDims.hcMult) + k.val)) =
+      mhcG1 := by
+  funext k
+  fin_cases k
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨0, by decide⟩ ⟨0, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden]
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨0, by decide⟩ ⟨1, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden]
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨1, by decide⟩ ⟨0, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden]
+  · refine (jaxbenchMhcStream_exact mhcDims _ _ _ _ ⟨1, by decide⟩ ⟨1, by decide⟩).trans ?_
+    rw [sum_fin_mhcMult]
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden]
+
+/-- End-to-end `JaxbenchMhc` (`paddedTokens = 2, tb = 1, hcMult = 2, hiddenSize = 2, hcMult3 = 3`,
+`highestPrecision = true`, `rmsEps = 3/2`, `hcPreEps = 1/4`, under `MhcOps.exact`): checks all four
+outputs (`new_res`, `mixes`, `sqrsum`, `layer2d`) on both token blocks. -/
+theorem jaxbenchMhc_endToEnd (junk : ℕ → ℝ) :
+    ∃ m', jaxbenchMhcRun MhcOps.exact mhcDims true (3 / 2) (1 / 4) mhcBufs junk mhcInitMem =
+        some m' ∧
+      -- new_res [2, 4]
+      m'.read 9 0 = 1 ∧ m'.read 9 1 = 2 ∧ m'.read 9 2 = 3 ∧ m'.read 9 3 = 4 ∧
+      m'.read 9 4 = 2 ∧ m'.read 9 5 = 1 ∧ m'.read 9 6 = -2 ∧ m'.read 9 7 = 1 ∧
+      -- mixes [2, 3]
+      m'.read 10 0 = 3 ∧ m'.read 10 1 = 0 ∧ m'.read 10 2 = 14 ∧
+      m'.read 10 3 = -2 ∧ m'.read 10 4 = 2 ∧ m'.read 10 5 = 3 ∧
+      -- sqrsum [2, 1]
+      m'.read 11 0 = 30 ∧ m'.read 11 1 = 10 ∧
+      -- layer2d [2, 2]
+      m'.read 12 0 = 13 / 4 ∧ m'.read 12 1 = 5 ∧ m'.read 12 2 = -1 ∧ m'.read 12 3 = 3 / 2 := by
+  have hd : mhcDims.Valid :=
+    ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
+  have hb : mhcBufs.Disjoint := ⟨by decide, by decide⟩
+  obtain ⟨m', hcall, hval, -⟩ :=
+    jaxbenchMhc_correct MhcOps.exact mhcDims hd true (3 / 2) (1 / 4) mhcBufs hb junk mhcInitMem
+  obtain ⟨hnew0, hmix0, hsqr0, hlay0⟩ := hval ⟨0, by decide⟩
+  obtain ⟨hnew1, hmix1, hsqr1, hlay1⟩ := hval ⟨1, by decide⟩
+  dsimp only [mhcBufs] at hnew0 hmix0 hsqr0 hlay0 hnew1 hmix1 hsqr1 hlay1
+  refine ⟨m', hcall, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  -- new_res token 0
+  · have h := hnew0 ⟨0, by decide⟩; rw [mhc_g0] at h; exact h
+  · have h := hnew0 ⟨1, by decide⟩; rw [mhc_g0] at h; exact h
+  · have h := hnew0 ⟨2, by decide⟩; rw [mhc_g0] at h; exact h
+  · have h := hnew0 ⟨3, by decide⟩; rw [mhc_g0] at h; exact h
+  -- new_res token 1
+  · have h := hnew1 ⟨0, by decide⟩; rw [mhc_g1] at h; exact h
+  · have h := hnew1 ⟨1, by decide⟩; rw [mhc_g1] at h; exact h
+  · have h := hnew1 ⟨2, by decide⟩; rw [mhc_g1] at h; exact h
+  · have h := hnew1 ⟨3, by decide⟩; rw [mhc_g1] at h; exact h
+  -- mixes token 0
+  · have h := hmix0 ⟨0, by decide⟩
+    rw [jaxbenchMhcMix_exact, mhc_g0, sum_fin_mhcHidden] at h
+    norm_num [mhcG0, mhcInitMem, Mem.read] at h
+    exact h
+  · have h := hmix0 ⟨1, by decide⟩
+    rw [jaxbenchMhcMix_exact, mhc_g0, sum_fin_mhcHidden] at h
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden] at h
+    exact h
+  · have h := hmix0 ⟨2, by decide⟩
+    rw [jaxbenchMhcMix_exact, mhc_g0, sum_fin_mhcHidden] at h
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden] at h
+    exact h
+  -- mixes token 1
+  · have h := hmix1 ⟨0, by decide⟩
+    rw [jaxbenchMhcMix_exact, mhc_g1, sum_fin_mhcHidden] at h
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims] at h
+    exact h
+  · have h := hmix1 ⟨1, by decide⟩
+    rw [jaxbenchMhcMix_exact, mhc_g1, sum_fin_mhcHidden] at h
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden] at h
+    exact h
+  · have h := hmix1 ⟨2, by decide⟩
+    rw [jaxbenchMhcMix_exact, mhc_g1, sum_fin_mhcHidden] at h
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden] at h
+    exact h
+  -- sqrsum tokens 0 and 1
+  · rw [jaxbenchMhcSqrsum_exact, mhc_g0, sum_fin_mhcHidden] at hsqr0
+    norm_num [mhcG0] at hsqr0
+    exact hsqr0
+  · rw [jaxbenchMhcSqrsum_exact, mhc_g1, sum_fin_mhcHidden] at hsqr1
+    norm_num [mhcG1] at hsqr1
+    exact hsqr1
+  -- layer2d token 0
+  · have h := hlay0 ⟨0, by decide⟩
+    rw [jaxbenchMhcLayer_exact] at h
+    simp only [mhc_g0, sum_fin_mhcMult, sum_fin_mhcHidden] at h
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden, sqrt_nine,
+      mhc_exp_neg_log3] at h
+    exact h
+  · have h := hlay0 ⟨1, by decide⟩
+    rw [jaxbenchMhcLayer_exact] at h
+    simp only [mhc_g0, sum_fin_mhcMult, sum_fin_mhcHidden] at h
+    norm_num [mhcG0, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden, sqrt_nine,
+      mhc_exp_neg_log3] at h
+    exact h
+  -- layer2d token 1
+  · have h := hlay1 ⟨0, by decide⟩
+    rw [jaxbenchMhcLayer_exact] at h
+    simp only [mhc_g1, sum_fin_mhcMult, sum_fin_mhcHidden] at h
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden, sqrt_four,
+      mhc_exp_neg_log3, mhc_exp_log3] at h
+    exact h
+  · have h := hlay1 ⟨1, by decide⟩
+    rw [jaxbenchMhcLayer_exact] at h
+    simp only [mhc_g1, sum_fin_mhcMult, sum_fin_mhcHidden] at h
+    norm_num [mhcG1, mhcInitMem, Mem.read, mhcDims, Dims.hcHidden, sqrt_four,
+      mhc_exp_neg_log3, mhc_exp_log3] at h
+    exact h
+
+end JaxbenchMhc
 
 end
 

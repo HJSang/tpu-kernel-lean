@@ -430,3 +430,60 @@ or that narrows what the Lean theorems cover. Kinds:
   separate `int32` accumulator type.
 - Alternative: add a separate checked-integer ops instance for the `int8`/`uint8` branch.
 - Kind: scope.
+## `JaxbenchMhc` (`AI-Hypercomputer/accelerator-agents` `JAXBench/benchmark/level2/56p_DeepSeek_V4_MHC/baseline.py`)
+
+### D-MHC-WRAPPER: theorems cover the `pallas_call` on padded arrays, not the wrapper or XLA epilogue
+- Decided: `jaxbenchMhc_correct` (`TpuKernelLean/Examples/JaxbenchMhc.lean`) models `_fused_kernel`
+  (`baseline.py:236-322`) and the `pallas_call` in `fused_post_pre_mixes` (`baseline.py:406-445`)
+  on the padded, pre-split arrays (`x2d`, `res2d`, `post2d`, `comb2d`, `fn_hi`, `fn_mid`, `fn_lo`,
+  `sc2d`, `hb2d`). `select_token_block`, `pad_to`, `trim_to`, `split_fn3`, the `hc_scale`/`hc_base`
+  reshapes and casts (`baseline.py:397-404,447`), `mhc_pre_gates` (`baseline.py:162-207`), and
+  `mhc_fused_post_pre` (`baseline.py:450-519`) are not modelled. `vmem_limit_bytes` and
+  `disable_bounds_checks=True` (`baseline.py:442-443`) are compiler hints outside the model.
+- Basis: Pallas-level scope of this library; `split_fn3`'s bit-level precision split relies on
+  IEEE-754 `reduce_precision` (not representable in real-valued memory, D-CORE-REAL-MEM).
+- Alternative: model `pad_to`/`trim_to` and `mhc_pre_gates` in exact arithmetic.
+- Kind: scope.
+
+### D-MHC-DIMS: positive sizes, `tb ∣ paddedTokens`, and `hcMult ≤ hcMult3`
+- Decided: `Dims.Valid` requires `0 < paddedTokens`, `0 < tb`, `paddedTokens % tb = 0`,
+  `0 < hcMult`, `0 < hiddenSize`, and `hcMult ≤ hcMult3`.
+- Basis: `select_token_block` and `pad_to` (`baseline.py:48-52,397-400`) guarantee
+  `padded_tokens % tb == 0`, which is required both so `grid=(padded_tokens // tb,)` covers all
+  `padded_tokens` rows and so `disable_bounds_checks=True` (`baseline.py:443`) has no out-of-bounds
+  tail block. Positive dimensions are required for non-empty grid/blocks (D-CORE-GRID-EMPTY) and
+  because `lay = pre_mix[:, 0:1] * gf[:, :h]` (`baseline.py:319`) assumes at least one stream.
+  `hcMult ≤ hcMult3` is a caller obligation unchecked by `fused_post_pre_mixes`
+  (`baseline.py:381-393`), required by `acc[:, :m]` and `hb_ref[:, :m]` (`baseline.py:317-318`);
+  standard DeepSeek-V4 callers use `hc_mult3 = hc_mult * (hc_mult + 2) ≥ hc_mult`.
+  `fused_post_pre_mixes` also does not assert `post2d.shape == (num_tokens, hc_mult)` or
+  `comb2d.shape == (num_tokens, hc_mult * hc_mult)` before `pallas_call`; the Lean `gridSpec`
+  encodes those shapes as caller obligations.
+- Alternative: omit `hcMult ≤ hcMult3` (unsound for `layer2d` when `hcMult3 < hcMult`).
+- Kind: launch obligation / stricter (positive sizes).
+
+### D-MHC-OPS: fixed-shape `MhcOps` hardware assumptions for token independence
+- Decided: `MhcOps` keeps all floating-point operations opaque (`casts`, `mul`, `add`, `div`,
+  `mulAdd`, `dot`, `rowSumSq`, `rsqrt`, `sigmoid`), with `dot` indexed by `(tb, hcHidden, hcMult3)`
+  and `rowSumSq` indexed by `(tb, hcHidden)`. `jaxbenchMhc_token_independent` is claimed at one
+  fixed compiled shape `d : Dims` only.
+- Basis: changing `tb`, `hcHidden`, or `hcMult3` changes the VMEM block shapes handed to
+  `dot_general` (`baseline.py:292-301`) and `jnp.sum(gf * gf, axis=-1)` (`baseline.py:304`), so
+  Mosaic may change blocking and fp32 accumulation order across shapes. Within one compiled shape,
+  the bitwise claim assumes each scalar op is deterministic, `mulAdd` lowers consistently for
+  `acc + comb * old` and `lay + pre_mix * gf` (allowing FMA fusion or separate mul+add),
+  `dot tb hcHidden hcMult3` lowers identically across the three `fn` chunks and depends only on its
+  two input rows, and `rowSumSq tb hcHidden` depends only on its row.
+- Alternative: omit block shapes from `dot`/`rowSumSq` (unsound across `tb`), or give each of the
+  three `dot_general` calls and each unrolled loop iteration its own op field.
+- Kind: hardware-dependent.
+
+### D-MHC-RMS-EPS: `rms_eps` positivity unchecked in `jaxbenchMhcLayer_exact`
+- Decided: `Dims.Valid` does not require `0 < rmsEps` because `MhcOps.exact.rsqrt` uses total
+  `1 / Real.sqrt` over `ℝ`. On hardware, callers must pass `rms_eps > 0` (the benchmark uses
+  `1e-6`, `baseline.py:629`) so `sqr / (m * h) + rms_eps` is strictly positive even on an all-zero
+  stream row and `jax.lax.rsqrt` never produces `+inf` or `NaN`.
+- Basis: exact real-arithmetic division/sqrt in Lean is total; the kernel itself does not check
+  `rms_eps > 0`.
+- Alternative: add `0 < rmsEps` to `Dims.Valid`.
+- Kind: launch obligation / scope.

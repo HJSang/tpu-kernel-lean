@@ -228,6 +228,39 @@
       ],
       "note": "Upstream JAX example TPU matmul kernel wrapped as a JAXBench workload. Models the float32-accumulator path on exact-multiple shapes (gm*l, gk*bk) @ (gk*bk, gn*r)."
     },
+    "jaxbench_mhc": {
+      "lean_module": "TpuKernelLean.Examples.JaxbenchMhc",
+      "level": "pallas_call",
+      "correct": [
+        "jaxbenchMhc_correct"
+      ],
+      "other": [
+        "jaxbenchMhc_token_independent",
+        "jaxbenchMhcStream_exact",
+        "jaxbenchMhcSqrsum_exact",
+        "jaxbenchMhcMix_exact",
+        "jaxbenchMhcLayer_exact"
+      ],
+      "witness": "TpuKernelLean.Tests.EndToEnd.jaxbenchMhc_endToEnd",
+      "repository": "AI-Hypercomputer/accelerator-agents",
+      "ref": "main",
+      "commit": "7c3c7c71532e2573d7ea482c518e5bb7d24da562",
+      "path": "JAXBench/benchmark/level2/56p_DeepSeek_V4_MHC/baseline.py",
+      "blob_sha": "49e4065a8d6f018f59ed073438946f17b2f5526b",
+      "functions": [
+        "_fused_kernel",
+        "fused_post_pre_mixes"
+      ],
+      "not_modelled": [
+        "select_token_block, pad_to, trim_to (wrapper token-block sizing and padding/trimming)",
+        "split_fn3 (3-chunk bf16 split of fn outside the kernel)",
+        "hc_scale / hc_base reshapes and f32 casts before the pallas_call",
+        "mhc_pre_gates and mhc_fused_post_pre (XLA gates epilogue and outer-shape reshapes)",
+        "vmem_limit_bytes and disable_bounds_checks (compiler hints)",
+        "benchmark harness (CONFIGS, create_inputs, get_inputs, workload, get_flops, benchmark)"
+      ],
+      "note": "DeepSeek-V4 MHC fused post-recombine + pre-mix GEMM + squared sum + in-block pre-gate collapse kernel. Models both gemm_precision='highest' (3-pass fn_hi/fn_mid/fn_lo dot_general) and 'default' (fn_hi only) on the padded arrays the pallas_call receives."
+    },
     "block_scaled_mm": {
       "lean_module": "TpuKernelLean.Examples.BlockScaledMm",
       "level": "pallas_call",
