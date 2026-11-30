@@ -5,12 +5,15 @@ set -euo pipefail
 mapfile -t tkl_modules < <(
   find TpuKernelLean -name '*.lean' -type f | LC_ALL=C sort | sed 's/\.lean$//; s|/|.|g'
 )
-if [[ -f TpuKernelLean.lean ]]; then
-  tkl_modules=("TpuKernelLean" "${tkl_modules[@]}")
+# The root module is not passed to leanchecker: a name that is also a directory prefix makes it
+# replay every module below it in parallel (about 182 GB for the whole library, against about
+# 3.5 GB for one module), which gets the job killed on a CI runner. So the root must hold nothing
+# to replay: imports only.
+if grep -vE '^(import TpuKernelLean\.[A-Za-z0-9_.]+)?$' TpuKernelLean.lean; then
+  echo "FAIL: TpuKernelLean.lean must contain only 'import TpuKernelLean.*' lines." >&2
+  exit 1
 fi
-# One module per process: given several modules, leanchecker loads them in parallel and its memory
-# grows with the count (about 177 GB for the whole library, against about 3.4 GB for one module),
-# which gets the job killed on a CI runner.
+# One module per process, for the same reason.
 for tkl_module in "${tkl_modules[@]}"; do
   lake env leanchecker "${tkl_module}"
 done
