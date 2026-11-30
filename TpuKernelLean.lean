@@ -20,6 +20,7 @@ import TpuKernelLean.Examples.GroupedScaledMm
 import TpuKernelLean.Examples.RouterTopk
 import TpuKernelLean.Examples.JaxbenchGemm
 import TpuKernelLean.Examples.JaxbenchMhc
+import TpuKernelLean.Examples.JaxbenchGmm
 import TpuKernelLean.Tests.Regression
 import TpuKernelLean.Tests.Scratch
 import TpuKernelLean.Tests.QkNormRope

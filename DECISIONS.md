@@ -487,3 +487,94 @@ or that narrows what the Lean theorems cover. Kinds:
   `rms_eps > 0`.
 - Alternative: add `0 < rmsEps` to `Dims.Valid`.
 - Kind: launch obligation / scope.
+
+## `JaxbenchGmm` (`AI-Hypercomputer/accelerator-agents`, `JAXBench/benchmark/level1/11p_Megablox_GMM/optimized.py`)
+
+### D-JB-GMM-SCOPE: `existing_out=None`, `transpose_rhs=False`, `k_rem == 0`, four flattened scalar-prefetch buffers
+- Decided: `TpuKernelLean/Examples/JaxbenchGmm.lean` models `gmm`'s nested `kernel`
+  (`optimized.py:399-480`), `_get_store_mask` (`:275-289`), the three index maps (`:482-505`),
+  and the `pallas_call` (`:507-551`) on the `existing_out is None`, `transpose_rhs=False`,
+  `k_rem == 0` path (the path run by the benchmark's `workload`, `:846-847`). `tgmm` (`:579-799`),
+  `existing_out` aliasing (`input_output_aliases={6: 0}`, `:508-513,418-428`),
+  `transpose_rhs=True`, `k_rem != 0` masking (`:430-437`), `make_group_metadata` (`:85-261`),
+  `_zero_uninitialized_memory` (`:292-305,560-566`), callable tiling lookup (`:378-382`),
+  `_validate_args`, and the benchmark harness (`:802-881`) are not modelled.
+  `num_scalar_prefetch=2` passes `(group_metadata, group_offset)` where `group_metadata` is the
+  3-tuple `(group_offsets, group_ids, m_tile_ids)` (`:261,536,554-555`); `gridSpec` models these
+  as four flattened int32 scalar-prefetch buffers `[goBuf, gidBuf, mtBuf, groupOffsetBuf]` in
+  order, matching `jax/_src/pallas/core.py:1438-1454` (`tree_util.tree_flatten(scalar_avals)`).
+  The leading `None` dimension of `rhs_block_spec` (`(None, tk, tn)`, `:519`) is modelled as size
+  `1` (`[1, tk, tn]`).
+- Basis: Pallas-level scope of this library; the benchmark path uses `existing_out=None`,
+  `transpose_rhs=False`, `k = 4096`, `tk = 1024` (`k_rem == 0`), `n = 1536`, `tn = 1024`
+  (`n_rem = 512 != 0`).
+- Alternative: add separate specs/proofs for `existing_out`, `transpose_rhs=True`, `k_rem != 0`,
+  and `tgmm`.
+- Kind: scope.
+
+### D-JB-GMM-DYN-GRID: dynamic grid dimension `num_active_tiles` modelled as static parameter `V`
+- Decided: `grid = (tiles_n, num_active_tiles, tiles_k)` (`optimized.py:543`) has a traced
+  (dynamic) second grid dimension `num_active_tiles`. `Dims.V` models its concrete integer value
+  for one call, and `ValidSchedule.v_pos` requires `0 < V`.
+- Basis: `Pallas/Core.lean` models `GridSpec.grid : List ℕ` as static grid dimensions for a single
+  call, and `PAL-GRID-EMPTY` (`WellDefined.grid_pos`) rejects empty grids (`V = 0`).
+- Alternative: extend `Pallas/Core.lean` with data-dependent dynamic grid bounds read from scalar
+  arguments and a 0-trip grid semantics.
+- Kind: scope / stricter (`0 < V`).
+
+### D-JB-GMM-EDGE-N: non-divisible `N` supported; exact-multiple `M`, `K`, and unchecked shape obligations
+- Decided: `out` has shape `[tilesM * tm, N]` and `rhs` has shape `[gCur, tilesK * tk, N]` with
+  `0 < N`, `N ≤ tilesN * tn`, and `tilesN * tn < N + tn` (stating `tilesN = ⌈N / tn⌉` without
+  natural subtraction, matching `_calculate_irregular_num_tiles`, `optimized.py:75-79,386`). The
+  last N tile overruns `N` when `¬ tn ∣ N`: out-of-bounds `rhs` columns read junk (`PAL-EDGE-READ`)
+  and out-of-bounds `out` columns are discarded on write-back (`PAL-EDGE-WRITE`); the theorem
+  claims correctness for all columns `c < N`. `m = tilesM * tm` is enforced by
+  `_calculate_num_tiles` (`:68-72,192`); `k = tilesK * tk` (`k_rem == 0`), `lhs.shape[1] == rhs.shape[1]`
+  (unchecked by `_validate_args`/`gmm`), `0 < N`, `0 < tilesK`, `0 < tm, tk, tn`,
+  `group_sizes.ndim == 1` (unchecked), and `group_offset.dtype == int32` (unchecked) are caller
+  obligations.
+- Basis: the benchmark itself runs with `N = 1536`, `tn = 1024` (`1536 % 1024 != 0`), so
+  restricting to `tn ∣ N` would miss the benchmark shape.
+- Alternative: restrict to `tn ∣ N` (rejected: misses the benchmark).
+- Kind: scope / launch obligation.
+
+### D-JB-GMM-SCHEDULE: `ValidSchedule` precondition and cases `make_group_metadata` does not guarantee
+- Decided: `jaxbenchGmm_correct` constrains only the first `V` entries of `gidBuf`/`mtBuf` and
+  `goBuf` on `[groupOffset, groupOffset + gCur]` via `ValidSchedule` (`v_pos`, `go_mono`, `gid_ge`,
+  `gid_lt`, `mt_lt`, `mt_mono`, `covered`), without requiring `go 0 = 0` or `go G_total = m`. No
+  claim is made for rows belonging to no active group: they keep whatever the output block held
+  (uninitialized VMEM/HBM; outside `pallas_call`, `_zero_uninitialized_memory` zeroes non-shard
+  rows only when `num_current_groups < num_total_groups`, `:560-566`, and never zeroes trailing
+  rows when `sum(group_sizes) < m` on an unsharded call, documented in
+  `e2e/test_jaxbench_gmm.py::test_jaxbench_gmm_sum_group_sizes_less_than_m`).
+- Basis: `make_group_metadata` (`optimized.py:85-261`) satisfies `ValidSchedule` when
+  `group_sizes >= 0`, `sum(group_sizes) <= m`, `0 <= group_offset`,
+  `group_offset + g_cur <= num_total_groups`, and at least one active group is non-empty, but does
+  NOT check or guarantee it when: (1) all active groups in the shard are empty (`num_active_tiles == 0`,
+  violating `v_pos`); (2) `sum(group_sizes) > m` (`group_tiles.sum()` can exceed
+  `total_repeat_length = tiles_m + num_groups - 1`, truncating `group_ids`/`m_tile_ids`, making
+  `jnp.roll` wrap around and break `mt_mono`, or letting `num_active_tiles` exceed the table
+  length); (3) `group_sizes` contains negative entries (breaking `go_mono` and `jnp.repeat`);
+  (4) `group_offset < 0` or `group_offset + g_cur > num_total_groups` (out-of-bounds `group_offsets`
+  or `rhs` shard index); or (5) int32 overflow in `cumsum` or `m_tile_ids * tm`.
+- Alternative: model `make_group_metadata` in Lean and prove it establishes `ValidSchedule` under
+  those input preconditions.
+- Kind: launch obligation.
+
+### D-JB-GMM-OPS: opaque `GmmOps` indexed by `(tm, tn, tk)`, `0 + dot` at `k_i == 0`, `cast_up_cast`, and `PAL-OUT-PERSIST`
+- Decided: `GmmOps` keeps `dot`, `add`, `cast`, `up` opaque, indexing `dot` by `(tm, tn, tk)` and
+  absorbing `.astype(input_dtype)` (`optimized.py:467-468`) into `dot`. At `k_i == 0`, `accNext`
+  evaluates `ops.add 0 (dotElem ...)` to match `acc_scratch = zeros_like; acc_scratch += dot`
+  (`:414-416,466`). `cast_up_cast` (`cast (up (cast x)) = cast x`) is required because `_store_accum`
+  has no whole-tile fast path (`:447-449`), so every row written by an earlier visit to an M tile
+  round-trips through `out.astype(f32)` and `.astype(preferred_element_type)` on every subsequent
+  visit to that M tile (holds for `bf16 → f32 → bf16` and `f32 → f32 → f32`, not for narrowing
+  outputs like `f64`). `jaxbenchGmm_elem_independent` is claimed at one fixed compiled shape `d`,
+  relying on `dot tm tn tk` depending only on its own row of `lhs` and column of `rhs` (not on
+  out-of-bounds edge columns `≥ N` in the last N tile) and on `PAL-OUT-PERSIST` across consecutive
+  visits to an M tile.
+- Basis: Mosaic may change MXU blocking/accumulation order across tile shapes and may fuse the
+  input cast with `dot_general`; `PAL-OUT-PERSIST` matches `docs/pallas/pipelining.md`.
+- Alternative: omit `(tm, tn, tk)` from `dot` (unsound across compiled shapes on hardware) or
+  separate `inCastLhs`/`inCastRhs` from `dot`.
+- Kind: hardware-dependent.

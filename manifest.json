@@ -261,6 +261,42 @@
       ],
       "note": "DeepSeek-V4 MHC fused post-recombine + pre-mix GEMM + squared sum + in-block pre-gate collapse kernel. Models both gemm_precision='highest' (3-pass fn_hi/fn_mid/fn_lo dot_general) and 'default' (fn_hi only) on the padded arrays the pallas_call receives."
     },
+    "jaxbench_gmm": {
+      "lean_module": "TpuKernelLean.Examples.JaxbenchGmm",
+      "level": "pallas_call",
+      "correct": [
+        "jaxbenchGmm_correct"
+      ],
+      "other": [
+        "jaxbenchGmmElem_exact",
+        "jaxbenchGmm_elem_independent"
+      ],
+      "witness": "TpuKernelLean.Tests.EndToEnd.jaxbenchGmm_endToEnd",
+      "repository": "AI-Hypercomputer/accelerator-agents",
+      "ref": "main",
+      "commit": "7c3c7c71532e2573d7ea482c518e5bb7d24da562",
+      "path": "JAXBench/benchmark/level1/11p_Megablox_GMM/optimized.py",
+      "blob_sha": "5acfd5b677acd9892269dbfd946bb1c226bf014b",
+      "functions": [
+        "_get_store_mask",
+        "gmm",
+        "kernel",
+        "lhs_transform_indices",
+        "rhs_transform_indices",
+        "out_transform_indices"
+      ],
+      "not_modelled": [
+        "tgmm (whole function)",
+        "existing_out (aliased output, input_output_aliases={6: 0})",
+        "transpose_rhs=True",
+        "k_rem != 0 masking",
+        "make_group_metadata",
+        "_zero_uninitialized_memory (applied outside the call when the rhs is a shard)",
+        "tiling lookup (callable tiling LUT)",
+        "benchmark harness (CONFIG, TUNED_PARAMS, get_flops, create_inputs, workload, benchmark)"
+      ],
+      "note": "JAXBench Megablox grouped matmul (gmm) kernel on the existing_out=None, transpose_rhs=False, k_rem==0 path. Covers non-divisible N (edge N tiles where N need not divide tn) and sharded rhs via group_offset; dynamic grid dimension num_active_tiles is parameterized as V and the visit schedule is constrained by ValidSchedule."
+    },
     "block_scaled_mm": {
       "lean_module": "TpuKernelLean.Examples.BlockScaledMm",
       "level": "pallas_call",

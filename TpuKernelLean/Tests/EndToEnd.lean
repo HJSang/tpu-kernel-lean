@@ -8,6 +8,7 @@ import TpuKernelLean.Examples.GroupedScaledMm
 import TpuKernelLean.Examples.RouterTopk
 import TpuKernelLean.Examples.JaxbenchGemm
 import TpuKernelLean.Examples.JaxbenchMhc
+import TpuKernelLean.Examples.JaxbenchGmm
 import TpuKernelLean.Tests.GroupedScaledMm
 
 /-!
@@ -1082,6 +1083,209 @@ theorem jaxbenchMhc_endToEnd (junk : ℕ → ℝ) :
     exact h
 
 end JaxbenchMhc
+
+/-! ### 11. `JaxbenchGmm` -/
+
+section JaxbenchGmm
+
+open Examples.JaxbenchGmm
+
+/-- Group-offset table for `jaxbenchGmm_endToEnd`: total 4 groups with `groupOffset = 1`,
+`gCur = 3` (active shard `[1, 4)`). Group 1 owns row `0`, group 2 is empty (`[1, 1)`), group 3 owns
+rows `1` and `2`, and row `3` belongs to no active group. -/
+private def gmmGo : ℕ → ℕ := fun i => [0, 0, 1, 1, 3].getD i 3
+
+/-- Group ids for the `V = 3` active visits: group 1 on M tile 0, then group 3 on M tiles 0 and 1. -/
+private def gmmGid : ℕ → ℕ := fun v => [1, 3, 3].getD v 3
+
+/-- M tile ids for the `V = 3` active visits: M tile 0 is visited twice consecutively (by groups 1
+and 3), then M tile 1 once (by group 3). -/
+private def gmmMt : ℕ → ℕ := fun v => [0, 0, 1].getD v 1
+
+/-- Dimensions for `jaxbenchGmm_endToEnd`: non-divisible `N = 3` with `tn = 2` (`tilesN = 2`,
+exercising the overrunning edge N tile), `gCur = 3`, `tilesM = 2`, `tm = 2`, `V = 3`, `tilesK = 2`,
+`tk = 2`. -/
+private def gmmDims : Dims where
+  gCur := 3
+  tilesN := 2
+  tilesM := 2
+  V := 3
+  tilesK := 2
+  N := 3
+  tm := 2
+  tk := 2
+  tn := 2
+
+/-- Distinct buffer ids for all 7 arguments/output of `JaxbenchGmm`. -/
+private def gmmBufs : Bufs where
+  goBuf := 0
+  gidBuf := 1
+  mtBuf := 2
+  groupOffsetBuf := 3
+  lhsBuf := 4
+  rhsBuf := 5
+  outBuf := 6
+
+/-- Concrete asymmetric initial memory for `jaxbenchGmm_endToEnd`:
+- scalar-prefetch buffers `0..3` hold `gmmGo`, `gmmGid`, `gmmMt`, and `groupOffset = 1`;
+- `lhs [4, 4]` (`4`): row 0 `[1, 2, -1, 3]`, row 1 `[2, -1, 4, 1]`, row 2 `[-2, 3, 0, 5]`;
+- `rhs [3, 4, 3]` (`5`): slice 0 (group 1) `[[2, -1, 3], [1, 4, -2], [3, 0, 1], [-1, 2, 5]]`,
+  slice 1 (empty group 2) zeros, slice 2 (group 3) `[[1, 3, -2], [4, -1, 2], [-2, 5, 1],
+  [3, 2, -4]]`. -/
+private def gmmInitMem : Mem
+  | 0, i => (gmmGo i : ℝ)
+  | 1, v => (gmmGid v : ℝ)
+  | 2, v => (gmmMt v : ℝ)
+  | 3, 0 => 1
+  -- lhs [4, 4]
+  | 4, 0 => 1
+  | 4, 1 => 2
+  | 4, 2 => -1
+  | 4, 3 => 3
+  | 4, 4 => 2
+  | 4, 5 => -1
+  | 4, 6 => 4
+  | 4, 7 => 1
+  | 4, 8 => -2
+  | 4, 9 => 3
+  | 4, 10 => 0
+  | 4, 11 => 5
+  -- rhs slice 0 (group 1 = 0 + groupOffset), [4, 3]
+  | 5, 0 => 2
+  | 5, 1 => -1
+  | 5, 2 => 3
+  | 5, 3 => 1
+  | 5, 4 => 4
+  | 5, 5 => -2
+  | 5, 6 => 3
+  | 5, 7 => 0
+  | 5, 8 => 1
+  | 5, 9 => -1
+  | 5, 10 => 2
+  | 5, 11 => 5
+  -- rhs slice 2 (group 3 = 2 + groupOffset), [4, 3]
+  | 5, 24 => 1
+  | 5, 25 => 3
+  | 5, 26 => -2
+  | 5, 27 => 4
+  | 5, 28 => -1
+  | 5, 29 => 2
+  | 5, 30 => -2
+  | 5, 31 => 5
+  | 5, 32 => 1
+  | 5, 33 => 3
+  | 5, 34 => 2
+  | 5, 35 => -4
+  | _, _ => 0
+
+/-- End-to-end `JaxbenchGmm` with non-divisible `N = 3`, `tn = 2` (`tilesN = 2`), non-zero
+`groupOffset = 1`, an empty active group (group 2), groups 1 and 3 sharing M tile 0, and 2 K tiles
+under `GmmOps.exact`: row 0 (group 1) is `[-2, 13, 13]`, row 1 (group 3, same M tile) is
+`[-7, 29, -6]`, and row 2 (group 3, M tile 1) is `[25, 1, -10]`. -/
+theorem jaxbenchGmm_endToEnd (junk : ℕ → ℝ) :
+    ∃ m', pallasCall (gridSpec gmmDims gmmBufs) (body GmmOps.exact gmmDims) junk gmmInitMem =
+        some m' ∧
+      m'.read 6 0 = -2 ∧ m'.read 6 1 = 13 ∧ m'.read 6 2 = 13 ∧
+      m'.read 6 3 = -7 ∧ m'.read 6 4 = 29 ∧ m'.read 6 5 = -6 ∧
+      m'.read 6 6 = 25 ∧ m'.read 6 7 = 1 ∧ m'.read 6 8 = -10 := by
+  have hsched : ValidSchedule gmmGo gmmGid gmmMt 1 3 2 2 3 := by
+    refine
+      { v_pos := by decide
+        go_mono := fun j hj i hi hij => by
+          interval_cases j <;> interval_cases i <;> decide
+        gid_ge := fun v hv => by interval_cases v <;> decide
+        gid_lt := fun v hv => by interval_cases v <;> decide
+        mt_lt := fun v hv => by interval_cases v <;> decide
+        mt_mono := fun v hv u huv => by
+          interval_cases v <;> interval_cases u <;> decide
+        covered := fun g hglo hghi r hlo hhi => by
+          interval_cases g
+          · change 0 ≤ r at hlo
+            change r < 1 at hhi
+            interval_cases r
+            exact ⟨0, by decide, rfl, rfl⟩
+          · change 1 ≤ r at hlo
+            change r < 1 at hhi
+            omega
+          · change 1 ≤ r at hlo
+            change r < 3 at hhi
+            interval_cases r
+            · exact ⟨1, by decide, rfl, rfl⟩
+            · exact ⟨2, by decide, rfl, rfl⟩ }
+  have hreq : Requires gmmDims gmmBufs gmmGo gmmGid gmmMt 1 gmmInitMem := by
+    refine
+      { sched := hsched
+        n_pos := by decide
+        n_le := by decide
+        tilesN_tight := by decide
+        tilesK_pos := by decide
+        tm_pos := by decide
+        tk_pos := by decide
+        tn_pos := by decide
+        read_go := fun i hlo hhi => by
+          dsimp only [gmmDims, gmmBufs] at hlo hhi ⊢
+          refine (decodeInt32_eq_some_iff _ _).mpr ⟨by simp [gmmInitMem, Mem.read], ?_⟩
+          interval_cases i <;> decide
+        read_gid := fun v hv => by
+          dsimp only [gmmDims, gmmBufs] at hv ⊢
+          refine (decodeInt32_eq_some_iff _ _).mpr ⟨by simp [gmmInitMem, Mem.read], ?_⟩
+          interval_cases v <;> decide
+        read_mt := fun v hv => by
+          dsimp only [gmmDims, gmmBufs] at hv ⊢
+          refine (decodeInt32_eq_some_iff _ _).mpr ⟨by simp [gmmInitMem, Mem.read], ?_⟩
+          interval_cases v <;> decide
+        read_groupOffset := (decodeInt32_eq_some_iff _ _).mpr
+          ⟨by norm_num [gmmInitMem, Mem.read, gmmBufs], by decide⟩
+        out_ne := by decide }
+  obtain ⟨m', hcall, hval, -⟩ := jaxbenchGmm_correct GmmOps.exact hreq junk
+  refine ⟨m', hcall, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have h := hval 1 (by decide) (by decide) 0 (by decide) (by decide) 0 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 1 (by decide) (by decide) 0 (by decide) (by decide) 1 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 1 (by decide) (by decide) 0 (by decide) (by decide) 2 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 3 (by decide) (by decide) 1 (by decide) (by decide) 0 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 3 (by decide) (by decide) 1 (by decide) (by decide) 1 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 3 (by decide) (by decide) 1 (by decide) (by decide) 2 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 3 (by decide) (by decide) 2 (by decide) (by decide) 0 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 3 (by decide) (by decide) 2 (by decide) (by decide) 1 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+  · have h := hval 3 (by decide) (by decide) 2 (by decide) (by decide) 2 (by decide)
+    rw [jaxbenchGmmElem_exact, show gmmDims.tilesK * gmmDims.tk = 4 from rfl] at h
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [gmmInitMem, Mem.read, gmmDims, gmmBufs] at h
+    exact h
+
+end JaxbenchGmm
 
 end
 
