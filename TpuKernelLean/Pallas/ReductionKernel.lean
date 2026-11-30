@@ -4,7 +4,8 @@ import TpuKernelLean.Pallas.RowKernel
 Reduction kernels: `pallas_call`s whose grid is `outerGrid ++ [nk]`, where the outer dimensions
 injectively tile one output array, the final dimension of length `nk` reduces into `nAcc` VMEM
 scratch accumulators (reset at step `0`, updated elementwise in the tile each step from input
-blocks), and the output block is written from the accumulators at step `nk - 1`.
+blocks), and the output block is written from the accumulators at step `nk - 1` (or on every step
+when `writeEveryStep = true`; earlier writes stay in VMEM and are overwritten before HBM write-back).
 
 `ReductionKernel.correct` proves, for every outer grid size, reduction length `nk > 0`, block
 shape, junk and initial memory satisfying `ReductionKernel.Valid`, that the run is well
@@ -265,6 +266,10 @@ structure ReductionKernel (nAcc : ℕ) where
   finalize : List ℕ → (ℕ → ℤ) → List (List ℕ → ℝ) → List ℕ → (Fin nAcc → ℝ) → ℝ
   /-- Per-dimension execution semantics for `outerGrid` (default: all `arbitrary`). -/
   outerDimSemantics : List DimSemantics := List.replicate outerGrid.length .arbitrary
+  /-- When `true`, write `finalize` to the output VMEM block on every reduction step rather than
+  only at `nk - 1`. Because the output block index is constant along the reduction axis, earlier
+  writes stay in VMEM and are overwritten before HBM write-back. -/
+  writeEveryStep : Bool := false
 
 namespace ReductionKernel
 
@@ -299,7 +304,8 @@ def gridSpec (rk : ReductionKernel nAcc) : GridSpec :=
     dimSemantics := rk.outerDimSemantics ++ [.arbitrary] }
 
 /-- Kernel body: reset the `nAcc` scratch accumulators to `init` at step `0`, apply `step`
-elementwise in the tile, and write `finalize` to the output block at step `nk - 1`. -/
+elementwise in the tile, and write `finalize` to the output block at step `nk - 1` (or on every
+step when `writeEveryStep = true`). -/
 def body (rk : ReductionKernel nAcc) : Body := fun g sc ins prev =>
   let og := g.take rk.outerGrid.length
   let kk := g.getD rk.outerGrid.length 0
@@ -307,8 +313,11 @@ def body (rk : ReductionKernel nAcc) : Body := fun g sc ins prev =>
     rk.step og kk sc ins loc fun j =>
       if kk = 0 then rk.init j else (prev.getD (j.val + 1) fun _ => 0) loc
   (fun loc =>
-    if kk = rk.nk - 1 then rk.finalize og sc ins loc (newAcc loc)
-    else (prev.getD 0 fun _ => 0) loc) ::
+    match rk.writeEveryStep with
+    | true => rk.finalize og sc ins loc (newAcc loc)
+    | false =>
+      if kk = rk.nk - 1 then rk.finalize og sc ins loc (newAcc loc)
+      else (prev.getD 0 fun _ => 0) loc) ::
     List.ofFn fun j : Fin nAcc => fun loc => newAcc loc j
 
 /-- Preconditions for a `ReductionKernel` run on initial memory `m0` to be well defined and free of
@@ -558,7 +567,9 @@ theorem wellDefined (rk : ReductionKernel nAcc) {m0 : Mem} (hv : rk.Valid m0) :
       simp [hag₀_eq]
     simp only [gridSpec, List.length_singleton] at houts
     rcases outs with _ | ⟨o0, _ | ⟨_, _⟩⟩ <;> simp at houts
-    simp only [body, hkk, ↓reduceIte, List.cons_append, List.nil_append, List.getD_cons_zero]
+    cases hwe : rk.writeEveryStep
+    · simp only [body, hwe, hkk, ↓reduceIte, List.cons_append, List.nil_append, List.getD_cons_zero]
+    · simp only [body, hwe, hkk, ↓reduceIte]
 
 noncomputable section
 
@@ -632,9 +643,12 @@ private theorem step_zero (rk : ReductionKernel nAcc) (junk : ℕ → ℝ) (m0 m
   set newAcc : List ℕ → Fin nAcc → ℝ := fun loc =>
     rk.step og 0 sc (loadIns rk.gridSpec junk m0 (og ++ [0])) loc rk.init
   set O : List ℕ → ℝ := fun loc =>
-    if (0 : ℕ) = rk.nk - 1 then
-      rk.finalize og sc (loadIns rk.gridSpec junk m0 (og ++ [0])) loc (newAcc loc)
-    else ((outsPrev ++ scratchPrev).getD 0 fun _ => 0) loc
+    match rk.writeEveryStep with
+    | true => rk.finalize og sc (loadIns rk.gridSpec junk m0 (og ++ [0])) loc (newAcc loc)
+    | false =>
+      if (0 : ℕ) = rk.nk - 1 then
+        rk.finalize og sc (loadIns rk.gridSpec junk m0 (og ++ [0])) loc (newAcc loc)
+      else ((outsPrev ++ scratchPrev).getD 0 fun _ => 0) loc
   refine ⟨O, newAcc, ?_, ?_, ?_⟩
   · simp only [stepGrid, gridSpec]
     change ((flushAndPrep (og ++ [0]) sc (junkAt junk (Nat.pair tag 0)) 0 [rk.outPair] (s0 :: ss) m).1, _) = _
@@ -647,7 +661,9 @@ private theorem step_zero (rk : ReductionKernel nAcc) (junk : ℕ → ℝ) (m0 m
   · intro loc
     simp [newAcc, accFold, List.range_succ, sc]
   · intro h1 loc
-    simp only [O, eq_true (show (0 : ℕ) = rk.nk - 1 by omega), ↓reduceIte]
+    cases hwe : rk.writeEveryStep
+    · simp only [O, hwe, eq_true (show (0 : ℕ) = rk.nk - 1 by omega), ↓reduceIte]
+    · simp only [O, hwe]
 
 /-- Subsequent reduction step (`0 < t`) at outer coordinate `og`: memory is unchanged because the
 output block index repeats, and each scratch accumulator reads its previous value inside
@@ -705,9 +721,12 @@ private theorem step_succ (rk : ReductionKernel nAcc) (junk : ℕ → ℝ) (m0 m
     rk.step og t sc (loadIns rk.gridSpec junk m0 (og ++ [t])) loc fun j =>
       if t = 0 then rk.init j else ((outsPrev ++ scratchPrev).getD (j.val + 1) fun _ => 0) loc
   set O' : List ℕ → ℝ := fun loc =>
-    if t = rk.nk - 1 then
-      rk.finalize og sc (loadIns rk.gridSpec junk m0 (og ++ [t])) loc (newAcc loc)
-    else ((outsPrev ++ scratchPrev).getD 0 fun _ => 0) loc
+    match rk.writeEveryStep with
+    | true => rk.finalize og sc (loadIns rk.gridSpec junk m0 (og ++ [t])) loc (newAcc loc)
+    | false =>
+      if t = rk.nk - 1 then
+        rk.finalize og sc (loadIns rk.gridSpec junk m0 (og ++ [t])) loc (newAcc loc)
+      else ((outsPrev ++ scratchPrev).getD 0 fun _ => 0) loc
   refine ⟨O', newAcc, ?_, ?_, ?_⟩
   · simp only [stepGrid, gridSpec]
     change ((flushAndPrep (og ++ [t]) sc jtag 0 [rk.outPair] (some (idx, O) :: ss) m).1, _) = _
@@ -723,7 +742,9 @@ private theorem step_succ (rk : ReductionKernel nAcc) (junk : ℕ → ℝ) (m0 m
     funext j
     exact hprev_eq j loc hloc
   · intro hnk loc
-    simp only [O', eq_true (show t = rk.nk - 1 by omega), ↓reduceIte]
+    cases hwe : rk.writeEveryStep
+    · simp only [O', hwe, eq_true (show t = rk.nk - 1 by omega), ↓reduceIte]
+    · simp only [O', hwe]
 
 /-- Running the first `n` (`0 < n ≤ nk`) reduction steps of outer tile `og`: memory gets the
 previous tile's write-back once, each scratch accumulator holds `accFold`, and at `n = nk` the

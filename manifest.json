@@ -201,6 +201,33 @@
       ],
       "note": "The TPU kernel benchmark (moe_router_topk_decode) vendors this file at the same commit. All three code paths of _topk_kernel are modelled: the one-token rank path, the bf16 packed-key rounds and the plain rounds."
     },
+    "jaxbench_gemm": {
+      "lean_module": "TpuKernelLean.Examples.JaxbenchGemm",
+      "level": "pallas_call",
+      "correct": [
+        "jaxbenchGemm_correct"
+      ],
+      "other": [
+        "jaxbenchGemm_elem_independent",
+        "jaxbenchGemmElem_exact"
+      ],
+      "witness": "TpuKernelLean.Tests.EndToEnd.jaxbenchGemm_endToEnd",
+      "repository": "AI-Hypercomputer/accelerator-agents",
+      "ref": "main",
+      "commit": "7c3c7c71532e2573d7ea482c518e5bb7d24da562",
+      "path": "JAXBench/benchmark/level1/8p_GEMM/optimized.py",
+      "blob_sha": "03436ade455f2533d9ea0bd182c5a2a0f3448034",
+      "functions": [
+        "matmul_kernel",
+        "matmul"
+      ],
+      "not_modelled": [
+        "integer accumulation path (acc_dtype = int32 for int8/int4/uint8/uint4 inputs, lines 81-82)",
+        "out_dtype deduction and mismatch TypeError (lines 72-79)",
+        "JAXBench harness (CONFIG, TUNED_PARAMS, get_flops, create_inputs, workload, benchmark)"
+      ],
+      "note": "Upstream JAX example TPU matmul kernel wrapped as a JAXBench workload. Models the float32-accumulator path on exact-multiple shapes (gm*l, gk*bk) @ (gk*bk, gn*r)."
+    },
     "block_scaled_mm": {
       "lean_module": "TpuKernelLean.Examples.BlockScaledMm",
       "level": "pallas_call",

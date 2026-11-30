@@ -6,6 +6,7 @@ import TpuKernelLean.Examples.QkNormRope
 import TpuKernelLean.Examples.BlockScaledMm
 import TpuKernelLean.Examples.GroupedScaledMm
 import TpuKernelLean.Examples.RouterTopk
+import TpuKernelLean.Examples.JaxbenchGemm
 import TpuKernelLean.Tests.GroupedScaledMm
 
 /-!
@@ -714,6 +715,104 @@ theorem routerTopk_endToEnd (junk : ℕ → ℝ) :
     exact h
 
 end RouterTopk
+
+/-! ### 9. `JaxbenchGemm` -/
+
+/-- Concrete initial memory for `jaxbenchGemm_endToEnd` (`gm = 2`, `gn = 2`, `gk = 2`, `l = 2`,
+`r = 3`, `bk = 2`, so `M = 4`, `N = 6`, `K = 4`):
+- `x [4, 4]` (`0`): `[[1, 2, -1, 3], [2, -1, 4, 0], [0, 3, 2, -2], [-1, 1, 3, 2]]`;
+- `y [4, 6]` (`1`): `[[2, -1, 3, 1, 4, 0], [1, 3, 0, -2, 2, 1], [-3, 2, 1, 4, 0, -1],
+  [4, 0, 2, 5, -1, 3]]`. -/
+private def jaxbenchGemmInitMem : Mem
+  | 0, 0 => 1
+  | 0, 1 => 2
+  | 0, 2 => -1
+  | 0, 3 => 3
+  | 0, 4 => 2
+  | 0, 5 => -1
+  | 0, 6 => 4
+  | 0, 7 => 0
+  | 0, 8 => 0
+  | 0, 9 => 3
+  | 0, 10 => 2
+  | 0, 11 => -2
+  | 0, 12 => -1
+  | 0, 13 => 1
+  | 0, 14 => 3
+  | 0, 15 => 2
+  | 1, 0 => 2
+  | 1, 1 => -1
+  | 1, 2 => 3
+  | 1, 3 => 1
+  | 1, 4 => 4
+  | 1, 5 => 0
+  | 1, 6 => 1
+  | 1, 7 => 3
+  | 1, 8 => 0
+  | 1, 9 => -2
+  | 1, 10 => 2
+  | 1, 11 => 1
+  | 1, 12 => -3
+  | 1, 13 => 2
+  | 1, 14 => 1
+  | 1, 15 => 4
+  | 1, 16 => 0
+  | 1, 17 => -1
+  | 1, 18 => 4
+  | 1, 19 => 0
+  | 1, 20 => 2
+  | 1, 21 => 5
+  | 1, 22 => -1
+  | 1, 23 => 3
+  | _, _ => 0
+
+/-- End-to-end `JaxbenchGemm` (`gm = 2`, `gn = 2`, `gk = 2`, `l = 2`, `r = 3`, `bk = 2`,
+under `GemmOps.exact`): checks six asymmetric entries spanning all four `(mi, ni)` output tiles and
+both K tiles (`(0,0)=19`, `(0,4)=5`, `(1,2)=10`, `(2,3)=-8`, `(3,1)=10`, `(3,5)=4`). -/
+theorem jaxbenchGemm_endToEnd (junk : ℕ → ℝ) :
+    ∃ m', pallasCall (Examples.JaxbenchGemm.gridSpec 2 2 2 2 3 2 0 1 2)
+        (Examples.JaxbenchGemm.body Examples.JaxbenchGemm.GemmOps.exact 2 3 2)
+        junk jaxbenchGemmInitMem = some m' ∧
+      m'.read 2 0 = 19 ∧ m'.read 2 4 = 5 ∧ m'.read 2 8 = 10 ∧
+      m'.read 2 15 = -8 ∧ m'.read 2 19 = 10 ∧ m'.read 2 23 = 4 := by
+  obtain ⟨m', hcall, hval, -⟩ :=
+    Examples.JaxbenchGemm.jaxbenchGemm_correct Examples.JaxbenchGemm.GemmOps.exact 2 2 2 2 3 2
+      0 1 2 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) junk jaxbenchGemmInitMem
+  have hentry : ∀ (row : Fin 4) (col : Fin 6),
+      m'.read 2 (row.val * 6 + col.val) =
+        ∑ k ∈ Finset.range 4,
+          jaxbenchGemmInitMem.read 0 (row.val * 4 + k) *
+            jaxbenchGemmInitMem.read 1 (k * 6 + col.val) := by
+    intro row col
+    have h := hval row col
+    rw [Examples.JaxbenchGemm.jaxbenchGemmElem_exact] at h
+    exact h
+  refine ⟨m', hcall, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have h := hentry ⟨0, by decide⟩ ⟨0, by decide⟩
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [jaxbenchGemmInitMem, Mem.read] at h
+    exact h
+  · have h := hentry ⟨0, by decide⟩ ⟨4, by decide⟩
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [jaxbenchGemmInitMem, Mem.read] at h
+    exact h
+  · have h := hentry ⟨1, by decide⟩ ⟨2, by decide⟩
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [jaxbenchGemmInitMem, Mem.read] at h
+    exact h
+  · have h := hentry ⟨2, by decide⟩ ⟨3, by decide⟩
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [jaxbenchGemmInitMem, Mem.read] at h
+    exact h
+  · have h := hentry ⟨3, by decide⟩ ⟨1, by decide⟩
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [jaxbenchGemmInitMem, Mem.read] at h
+    exact h
+  · have h := hentry ⟨3, by decide⟩ ⟨5, by decide⟩
+    simp only [Finset.sum_range_succ, Finset.sum_range_zero] at h
+    norm_num [jaxbenchGemmInitMem, Mem.read] at h
+    exact h
 
 end
 

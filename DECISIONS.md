@@ -385,3 +385,48 @@ or that narrows what the Lean theorems cover. Kinds:
 - Basis: the Pallas-level scope of this library.
 - Alternative: model the wrapper's padding and slice.
 - Kind: scope.
+
+## `JaxbenchGemm` (`AI-Hypercomputer/accelerator-agents`, `JAXBench/benchmark/level1/8p_GEMM/optimized.py`)
+
+### D-JBG-DIVISIBLE: exact-multiple shapes `(gm * l, gk * bk)` and `(gk * bk, gn * r)` are a caller obligation
+- Decided: `gridSpec` and `jaxbenchGemm_correct` (`TpuKernelLean/Examples/JaxbenchGemm.lean`)
+  require `M = gm * l`, `N = gn * r`, `K = gk * bk` with `gm`, `gn`, `gk`, `l`, `r`, `bk > 0`
+  (matching `x.shape[1] == y.shape[0]`).
+- Basis: `optimized.py:95` sets `grid=(x.shape[0] // l, y.shape[1] // r, x.shape[1] // block_k)`
+  using floor division and never checks divisibility, positivity, or `x.shape[1] == y.shape[0]`.
+  When `K` is not a multiple of `block_k`, the kernel silently drops the trailing `K % block_k`
+  contraction elements (verified in `e2e/test_jaxbench_gemm.py::test_jaxbench_gemm_non_multiple_k_truncates`);
+  when `M` is not a multiple of `l` or `N` is not a multiple of `r`, the trailing output rows or
+  columns are never written and remain uninitialised; when any dimension is smaller than its tile
+  size, the grid is empty (rejected by D-CORE-GRID-EMPTY).
+- Alternative: specify the truncated product over `(K // block_k) * block_k` and leave unwritten
+  edge stripes unspecified.
+- Kind: launch obligation.
+
+### D-JBG-OPS: opaque `GemmOps` indexed by `(l, r, bk)`, fixed-shape independence, `0 + dot` at step 0, every-step VMEM output write
+- Decided: `GemmOps.dot` takes the compiled block shape `(l, r, bk)` (`JaxbenchGemm.lean`), so
+  `jaxbenchGemm_elem_independent` claims element independence at one compiled shape only (not
+  across different block shapes). At `k == 0`, `body` computes `ops.add 0 (ops.dot ...)` to match
+  `acc_ref[...] = jnp.zeros_like(acc_ref); acc_ref[...] = acc_ref[...] + jnp.dot(...)`
+  (`optimized.py:46-54`). On every step, `body` writes `o_tile_ref[...] = acc_ref[...].astype(...)`
+  (`optimized.py:57`), proved via `ReductionKernel.writeEveryStep := true`: because the output
+  block index `(i, j)` is constant across K steps, earlier writes stay in VMEM and are overwritten
+  before HBM write-back.
+- Basis: changing `(l, r, bk)` can change Mosaic's MXU tiling and fp32 accumulation order; `0 + x`
+  at `k == 0` is faithful to the Python body; `PAL-OUT-PERSIST` / `PAL-OUT-FLUSH` model VMEM
+  overwrite before HBM flush.
+- Alternative: omit `(l, r, bk)` from `dot` (unsound across compiled shapes on hardware) or guard
+  the output write to `k == gk - 1` (would not match `optimized.py:57`).
+- Kind: hardware-dependent / scope.
+
+### D-JBG-SCOPE: float32 accumulation path only
+- Decided: theorems model the float32 accumulator path (`acc_dtype = jnp.float32`,
+  `optimized.py:80`) of `matmul_kernel` and `matmul` (`optimized.py:45-57,84-101`). The `int32`
+  accumulator branch for `int8`/`int4`/`uint8`/`uint4` inputs (`optimized.py:81-82`, which also
+  checks only `x.dtype`, not `y.dtype`), host `out_dtype` deduction (`optimized.py:72-79`), and the
+  JAXBench harness (`CONFIG`, `TUNED_PARAMS`, `get_flops`, `create_inputs`, `workload`, `benchmark`,
+  `optimized.py:30-43,104-153`) are not modelled.
+- Basis: Pallas-level scope of this library; the integer branch uses integer arithmetic and a
+  separate `int32` accumulator type.
+- Alternative: add a separate checked-integer ops instance for the `int8`/`uint8` branch.
+- Kind: scope.
