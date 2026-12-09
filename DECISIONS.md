@@ -186,70 +186,109 @@ or that narrows what the Lean theorems cover. Kinds:
 ## `RouterTopk` (`sglang_tpu/kernels/router_topk.py`)
 
 ### D-ROUTER-TIE: the selection order and its tie rule are the spec
-- Decided: `mathRow` (`TpuKernelLean/Examples/RouterTopk.lean:236`) selects by `Before`
-  (`:51`): `j` precedes `e` when `c e < c j`, or `c j = c e` and `j < e`. `rank` (`:80`) counts the
-  experts before `e`, `atRank` (`:135`) returns the expert of a given rank, and
-  `atRank_before_atRank` (`:155`) and `atRank_before_unselected` (`:162`) restate the order and
-  that no unselected expert beats a selected one. The kernel's own rank formula
-  (`router_topk.py:121-131`) is proved equal to `Before` (`tileBefore_iff`, `:403`), not assumed.
-- Basis: the module docstring (`router_topk.py:5-6,97-99`) and the benchmark task contract
-  (ties go to the lowest expert id; ids in selection order). `rank` is the position in a stable
-  descending sort, the formulation of the benchmark's float64 oracle.
+- Decided: `mathRow` and `mathRow1tok` (`TpuKernelLean/Examples/RouterTopk.lean`) select by `Before`:
+  `j` precedes `e` when `c e < c j`, or `c j = c e` and `j < e`. `rank` counts the experts before
+  `e`, `atRank` returns the expert of a given rank, and `atRank_before_atRank` and
+  `atRank_before_unselected` restate the order and that no unselected expert beats a selected one.
+  `_topk_kernel_1tok`'s tiled rank formula (`router_topk.py:114-128`) is proved equal to `Before`
+  (`tileBefore_iff`), not assumed.
+- Basis: the module docstring (`router_topk.py:6,89-91`). `rank` is the position in a stable
+  descending sort.
 - Alternative: specify only the selected set; that would not pin the returned order or ties.
 - Kind: scope.
 
-### D-ROUTER-EXACT: compares, max, integer min, `where` and one-term sums are exact
-- Decided: only the float arithmetic is opaque (`RouterOps`, `:177`: casts, `exp`, `+`, `/`, `*`,
-  the renormalization `rowSum`). `>`, `>=`, `==`, `jnp.max` of f32 values, every integer op and
-  `jnp.where` are exact. `jnp.sum(jnp.where(hit, scores, 0.0))` (`router_topk.py:81,140-144`) is the
-  real sum, because at most one term is non-zero and adding exact zeros is exact in IEEE.
-- Basis: IEEE comparison and `max` return or compare the operands themselves; `x + 0 = x` for every
-  finite `x` (`-0.0` and `+0.0` are one value here, D-CORE-REAL-MEM).
-- Alternative: opaque compares and reductions; the selection could then not be stated.
-- Kind: hardware-dependent (IEEE behaviour of Mosaic's compare, max and add).
-
-### D-ROUTER-NEGINF: the `-inf` mask is `⊥` of `WithBot ℝ`, inside the body only
-- Decided: the round loop keeps `choice` as `Fin E → WithBot ℝ` (`RoundState`, `:254`) and
-  masks a picked lane with `⊥` (`router_topk.py:61,84`). Memory never holds `-inf`.
-- Basis: `-inf` is below every finite f32 and equal to itself, which is what `max` and `==` use.
-- Alternative: an extended-real memory model.
+### D-ROUTER-TWO-CALLS: two `GridSpec`s / bodies; wrapper `.T`, bias reshape, and `_vmem_limit` outside scope
+- Decided: `router_topk_jax` (`router_topk.py:166-230`) dispatches between two distinct
+  `pallas_call`s, modelled as two `GridSpec`s and two bodies:
+  - `_topk_kernel` (`gridSpec`, `body`, `routerTopk_correct`, `routerTopkSpec_correct`): gridded
+    over token tiles with `grid = [cdiv tokens block]` (for any `0 < block`, with `blockTokens`
+    and `blockTokens_pos` covering `router_topk.py:206-208`), `dimension_semantics = [.parallel]`,
+    `logits [tokens, experts]` tiled `(block, experts)` at `(i, 0)`, `bias [experts]` at `(0,)`,
+    and transposed HBM outputs `weights, ids [k, tokens]` tiled `(k, block)` at `(0, i)`.
+    Edge tiles (`¬ block ∣ tokens`) read junk in padded token columns (`PAL-EDGE-READ`) and drop
+    them on write-back (`PAL-EDGE-WRITE`). The wrapper's trailing `weights.T, ids.T`
+    (`router_topk.py:230`) runs outside `pallas_call`, so the round-path theorems are stated on
+    the `[k, tokens]` HBM arrays.
+  - `_topk_kernel_1tok` (`gridSpec1tok`, `body1tok`, `routerTopk1tok_correct`,
+    `routerTopk1tokSpec_correct`): `grid = [1]`, default `dimSemantics`, `logits [1, experts]`,
+    `bias [experts]`, outputs `[1, k]`.
+  Host-side `bias.reshape(experts).astype(float32)` (`router_topk.py:185`) is not modelled (`bias`
+  already holds f32 values; the redundant `.astype(float32)` in `_topk_kernel_1tok` at `:106` is
+  an f32-to-f32 no-op). `_vmem_limit` (`:148-163`), `vmem_limit_bytes`, and `allow_input_fusion`
+  are compiler hints and not modelled.
+- Basis: Pallas-level scope of this library.
+- Alternative: model the wrapper transpose and dispatch as a single post-processed runner.
 - Kind: scope.
 
-### D-ROUTER-PACKED: bf16 keys through opaque bitcasts, one stated bit fact, `experts < 32768`
-- Decided: the packed path (`router_topk.py:63-69,76-78`) is transcribed with opaque
-  `f32Bits`/`f32OfBits` (`:177`), `>> 16` as floor division by `65536` and `& 0xFFFF` as the
-  non-negative remainder. The proof needs `RouterOps.Bf16BitsExact` (`:201`): a bf16 value
-  promoted to f32, cut to its top 16 bits and shifted back, bitcasts to itself. `Supports.packed_fits`
-  (`:369`) requires `experts < 32768` with bf16 logits, so `expert * 2^16 + bits` and
-  `no_key = experts * 2^16` fit in int32 and the model's unbounded integers agree with the kernel.
-- Basis: an IEEE f32 that is a bf16 value has zero low 16 bits. Memory holds reals, so the
-  fact is stated, not proved; the e2e test runs the packed path. `RouterOps.exact` (`:208`) does not
-  satisfy it, so the end-to-end witness uses f32 logits.
-- Alternative: a bit-level float model.
-- Kind: hardware-dependent / launch obligation (`experts < 32768`).
+### D-ROUTER-EXACT: compares, max, f32 expert-iota min (`experts ≤ 2^24`), `where`, and one-term sums are exact
+- Decided: only the float arithmetic is opaque (`RouterOps`: `casts`, `exp`, `add`, `div`, `mul`,
+  and `rowSum k` for `_topk_kernel_1tok`'s `jnp.sum(weights, axis=-1)` at `router_topk.py:142`).
+  `>`, `>=`, `==`, `jnp.max` of f32 values, `jnp.where`, integer sums in `_topk_kernel_1tok`,
+  `jnp.min` over the f32 expert iota (`router_topk.py:63-65,69-73`) and its `.astype(int32)`
+  (`:77`), and `jnp.sum(jnp.where(hit, scores, 0.0))` (`:75,134-138`) are modelled exactly.
+  `Supports.experts_f32_exact` requires `experts ≤ 2 ^ 24`, the exact IEEE-754 float32 boundary
+  so every expert id `0..experts - 1` and the sentinel `jnp.float32(experts)` (`:70`) are exact
+  and distinct in f32 (matching the docstring's "exact below 2^24" at `:42`; above `2^24`,
+  distinct expert ids collide in f32 and `hit` matches multiple lanes).
+- Basis: IEEE comparison and `max` return or compare the operands themselves; integers in
+  `[0, 2^24]` have exact f32 representations; `x + 0 = x` for every finite `x` (`-0.0` and `+0.0`
+  are one value here, D-CORE-REAL-MEM).
+- Alternative: opaque compares and reductions (selection could then not be stated) or a bit-level
+  float model for the f32 iota.
+- Kind: hardware-dependent / launch obligation (`experts ≤ 2 ^ 24`).
 
-### D-ROUTER-ROWS: row-by-row body; rank tiles summed over lanes
-- Decided: `body` (`:347`) computes each output row from its logits row with `kernelRow`
-  (`:308`); `rowSum tokens k` is parameterised by the `[tokens, k]` shape. The rank path's double
-  loop over 128-lane tiles (`router_topk.py:121-133`) is one sum over lanes `j` with the tile of `j`
-  and `e` read from `j / 128` and `e / 128` (`tileRank`, `:296`). The transposes and broadcasts of
-  `router_topk.py:116-117,145-146` move data only and are not modelled.
-- Basis: every op of `_topk_kernel` acts along the expert axis; the dispatch to the rank path
-  (`router_topk.py:35`, `UseRankPath`, `:300`) requires `experts % 128 == 0`, so the tiles cover
-  every lane once.
-- Alternative: transcribe the `[tokens, experts]` arrays and the tile loops literally.
-- Kind: scope.
+### D-ROUTER-RENORM: distinct float renormalization orders in the two kernels; equal under exact arithmetic
+- Decided: `_topk_kernel` accumulates `total = ((0 + w_0) + w_1) + ... + w_{k-1}` (`foldSum`,
+  `router_topk.py:66,78`) and rescales with `w_ref[...] * (scale / (total + eps))` (`renormRow`,
+  `:80-81`), which uses no cross-lane `rowSum` reduction and gives `routerTopk_batch_invariant`
+  across any `(tokens, block)` under `RouterOps`. `_topk_kernel_1tok` still computes
+  `weights / (jnp.sum(weights, axis=-1, keepdims=True) + eps) * scale` (`renormRow1tok`,
+  `:141-143`). Because these are different floating-point expressions, the two paths have separate
+  opaque-ops specs (`mathRow` vs `mathRow1tok`), linked under exact real arithmetic by
+  `mathRow_exact_eq_mathRow1tok_exact`. (Note: `_topk_kernel_1tok`'s docstring at `:94` still claims
+  "Bit-identical to the round loop", which no longer holds in float32 when `renormalize=True`.)
+- Basis: faithful line-by-line transcription of `router_topk.py:66-81` and `:141-143`.
+- Alternative: unify both behind one opaque renormalization op (would hide the real float
+  divergence between the two kernels).
+- Kind: scope / hardware-dependent (`routerTopk_batch_invariant` assumes scalar ops do not vary
+  across tile shapes).
 
-### D-ROUTER-SCOPE: `0 < tokens`, `0 < k <= experts`; no exact-arithmetic theorem
-- Decided: `Supports` (`:365`) requires `0 < tokens`, `0 < k`, `k <= experts`. With `k > experts`
-  the round loop would pick an already masked lane again; the kernel does not check this. No
-  `*_exact` theorem links `score` to the real sigmoid: the claim is the bitwise one over
-  `RouterOps`. The bias is the f32 buffer the `pallas_call` receives; the host-side
-  `bias.reshape(experts).astype(float32)` (`router_topk.py:190`) is not modelled.
-- Basis: top-k of fewer than `k` experts has no meaning for the caller; positive sizes are
-  required for non-empty blocks (D-CORE-GRID-EMPTY).
-- Alternative: specify the repeated-lane output for `k > experts`.
-- Kind: stricter (`k <= experts`) / scope.
+### D-ROUTER-NAN-NEGINF: NaN guard is identity on `ℝ`; `-inf` mask is `⊥` of `WithBot ℝ`; non-NaN finite `choice` obligation
+- Decided: both kernels guard NaN `choice` with
+  `jnp.where(choice == choice, choice, jnp.finfo(jnp.float32).min)` (`router_topk.py:62,108`),
+  modelled as `nanGuard := id` because memory holds reals (`D-CORE-REAL-MEM`) where NaN cannot be
+  expressed and `x == x` is always true. The round loop keeps `choice` as `Fin E → WithBot ℝ`
+  (`RoundState`) and masks each picked lane with `⊥` (`router_topk.py:79`).
+  Caller obligations for non-real IEEE inputs:
+  - Claims cover non-NaN inputs only. On an all-non-NaN row, `choice == choice` is always true so
+    `finfo.min` is never substituted and cannot collide with a real `choice` value; however, if a
+    row mixes NaN with non-NaN entries at `finfo.min` or `-inf`, the substituted `finfo.min` can
+    tie with or outrank those non-NaN entries.
+  - `±inf` logits with finite `bias` produce finite sigmoid scores (`1.0` / `0.0`) and finite
+    `choice`, but `bias = -inf` produces `choice = -inf`, which collides with `_topk_kernel`'s
+    `-jnp.inf` mask (`:79`) and causes duplicate expert ids once all `choice > -inf` experts are
+    picked (unlike `_topk_kernel_1tok`, which has no `-inf` mask). Thus callers must supply
+    non-NaN logits and finite `bias` (so `choice` is finite and non-NaN), and `eps > 0` when
+    `renormalize=True` so `total + eps ≠ 0`.
+- Basis: `-inf` is below every finite f32 and equal to itself; real-valued memory models finite
+  real values only.
+- Alternative: an IEEE extended-real memory model with `±inf` and NaN.
+- Kind: scope / launch obligation.
+
+### D-ROUTER-COLS: column-by-column round body; rank tiles summed over lanes; `0 < tokens`, `0 < k ≤ experts`
+- Decided: `body` computes each token column `bt` of the transposed `[experts, block]` tile
+  independently with `roundCol` (every op of `_topk_kernel` acts along `axis=0`), and `body1tok`
+  computes the single token row with `rankRow` (`tileRank` sums over all `E` lanes, matching the
+  double loop over `tiles = E // 128` 128-lane tiles under `Supports1tok.experts_mod : E % 128 = 0`).
+  Pure data-movement transposes/broadcasts (`router_topk.py:53,56-58,110-111,139-140`) are
+  folded into indexing. `Supports` requires `0 < tokens`, `0 < k`, `k ≤ experts`, `experts ≤ 2^24`;
+  `Supports1tok` requires `0 < k`, `k ≤ experts`, `experts % 128 = 0`, `experts ≤ 1024` (matching
+  `router_topk.py:187` plus `0 < k`). With `k > experts`, `_topk_kernel` would re-pick masked
+  lanes; the kernel does not check `0 < tokens`, `0 < k`, `k ≤ experts`, or `experts ≤ 2^24`.
+- Basis: positive sizes are required for non-empty grid/blocks (D-CORE-GRID-EMPTY); `k ≤ experts`
+  and `experts ≤ 2^24` are required for distinct top-k selection in `_topk_kernel`.
+- Alternative: transcribe the `[experts, block]` / `[kp, 128]` intermediate arrays literally.
+- Kind: stricter (`k ≤ experts`, `0 < k`) / launch obligation / scope.
 
 ## `TrueOnPolicyNorm` (PR 2299 `sglang_tpu/rl/true_on_policy/norm_kernel.py`)
 

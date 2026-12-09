@@ -59,6 +59,21 @@ helper_dest="${TMPDIR_KERNELS}/${helper_path}"
 mkdir -p "$(dirname "${helper_dest}")"
 curl -sSfL "https://raw.githubusercontent.com/${top_repo}/${top_commit}/${helper_path}" -o "${helper_dest}"
 
+# Fetch helper module imported lazily at call time by router_topk.py
+# at the exact commit pinned for router_topk in manifest.json, and verify its blob SHA.
+rt_repo="$(jq -er '.kernels.router_topk.repository' "${MANIFEST}")"
+rt_commit="$(jq -er '.kernels.router_topk.commit' "${MANIFEST}")"
+rt_helper_path="sglang_tpu/kernels/vmem_limit.py"
+rt_helper_sha="fe06bdb985984f3e138bb0bae285fbb1a17a42b6"
+rt_helper_dest="${TMPDIR_KERNELS}/${rt_helper_path}"
+mkdir -p "$(dirname "${rt_helper_dest}")"
+curl -sSfL "https://raw.githubusercontent.com/${rt_repo}/${rt_commit}/${rt_helper_path}" -o "${rt_helper_dest}"
+rt_helper_actual="$(git hash-object "${rt_helper_dest}")"
+if [[ "${rt_helper_actual}" != "${rt_helper_sha}" ]]; then
+  echo "ERROR: router_topk helper (${rt_helper_path}@${rt_commit}): git blob SHA ${rt_helper_actual} != ${rt_helper_sha}" >&2
+  exit 1
+fi
+
 export JAX_PLATFORMS=cpu
 export TKL_E2E_KERNELS_DIR="${TMPDIR_KERNELS}"
 "${VENV}/bin/pytest" "${REPO_ROOT}/e2e" -q

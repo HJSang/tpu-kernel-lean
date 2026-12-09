@@ -587,23 +587,20 @@ private theorem routerScore_negLog3 : score RouterOps.exact .f32 (-Real.log 3) =
   rw [neg_neg, Real.exp_log (by norm_num)]
   norm_num
 
-/-- `mathRow` at `RouterOps.exact`, `f32`, `tokens = k = 2`, renormalized with `eps = 1/4`,
-`scale = 5/2`, once the scores `s` and biased choices `c` of the row are known. -/
+/-- `mathRow` at `RouterOps.exact`, `f32`, `k = 2`, renormalized with `eps = 1/4`, `scale = 5/2`,
+once the scores `s` and biased choices `c` of the token are known. -/
 private theorem routerRow (x b s c : Fin 3 → ℝ)
     (hs : ∀ e, score RouterOps.exact .f32 (x e) = s e)
     (hc : ∀ e, choice RouterOps.exact .f32 (x e) (b e) = c e) (i : ℕ) :
-    (mathRow RouterOps.exact .f32 2 2 true (1 / 4) (5 / 2) x b).1 i =
-        gatherAt s (atRank c i) /
-          (gatherAt s (atRank c 0) + gatherAt s (atRank c 1) + 1 / 4) * (5 / 2) ∧
-      (mathRow RouterOps.exact .f32 2 2 true (1 / 4) (5 / 2) x b).2 i = atRank c i := by
+    (mathRow RouterOps.exact .f32 2 true (1 / 4) (5 / 2) x b).1 i =
+        gatherAt s (atRank c i) *
+          ((5 / 2) / (gatherAt s (atRank c 0) + gatherAt s (atRank c 1) + 1 / 4)) ∧
+      (mathRow RouterOps.exact .f32 2 true (1 / 4) (5 / 2) x b).2 i = atRank c i := by
   have hs' : (fun e => score RouterOps.exact .f32 (x e)) = s := funext hs
   have hc' : (fun e => choice RouterOps.exact .f32 (x e) (b e)) = c := funext hc
-  simp only [mathRow, hs', hc']
-  refine ⟨?_, trivial⟩
-  change gatherAt s (atRank c i) / ((∑ j : Fin 2, gatherAt s (atRank c j.val)) + 1 / 4) *
-    (5 / 2) = _
-  rw [Fin.sum_univ_two]
-  rfl
+  simp only [mathRow, hs', hc', renormRow, ↓reduceIte, foldSum_exact]
+  simp only [RouterOps.exact, Fin.sum_univ_two, Fin.val_zero, Fin.val_one]
+  exact ⟨trivial, trivial⟩
 
 open Classical in
 private theorem rank_three (c : Fin 3 → ℝ) (e : Fin 3) :
@@ -611,35 +608,45 @@ private theorem rank_three (c : Fin 3 → ℝ) (e : Fin 3) :
       (if Before c 2 e then 1 else 0) := by
   rw [rank, Finset.card_filter, Fin.sum_univ_three]
 
-/-- Concrete initial memory for `routerTopk_endToEnd` (`tokens = 2`, `experts = 3`, `k = 2`):
-- `logits` (`0`): row 0 `[log 3, 0, -log 3]` (scores `[3/4, 1/2, 1/4]`), row 1
-  `[log 3, -log 3, -log 3]` (scores `[3/4, 1/4, 1/4]`);
-- `bias` (`1`): `[0, 1/2, 1]`, so the biased choices are `[3/4, 1, 5/4]` and `[3/4, 3/4, 5/4]`:
-  row 0 picks experts `2, 1` by bias against their unbiased order, row 1 picks `2` and then breaks
-  the tie between `0` and `1` toward `0`. -/
+/-- Concrete initial memory for `routerTopk_endToEnd` (`tokens = 3`, `block = 2`, `experts = 3`,
+`k = 2`, so `grid = [2]` with a partial second tile holding token 2):
+- `logits` (`0`, `[3, 3]`):
+  - token 0: `[log 3, 0, -log 3]` (scores `[3/4, 1/2, 1/4]`),
+  - token 1: `[log 3, -log 3, -log 3]` (scores `[3/4, 1/4, 1/4]`),
+  - token 2: `[-log 3, log 3, -log 3]` (scores `[1/4, 3/4, 1/4]`);
+- `bias` (`1`, `[3]`): `[0, 1/2, 1]`, giving biased choices `[3/4, 1, 5/4]`, `[3/4, 3/4, 5/4]`,
+  and `[1/4, 5/4, 5/4]`: token 0 picks `2, 1` by bias against unbiased score order; token 1 picks
+  `2` then breaks the `0` vs `1` tie toward `0`; token 2 (in the partial edge tile) breaks the `1`
+  vs `2` tie toward `1` then picks `2`. -/
 private def routerInitMem : Mem
   | 0, 0 => Real.log 3
   | 0, 2 => -Real.log 3
   | 0, 3 => Real.log 3
   | 0, 4 => -Real.log 3
   | 0, 5 => -Real.log 3
+  | 0, 6 => -Real.log 3
+  | 0, 7 => Real.log 3
+  | 0, 8 => -Real.log 3
   | 1, 1 => 1 / 2
   | 1, 2 => 1
   | _, _ => 0
 
-/-- End-to-end `RouterTopk` on the round-loop path (`tokens = 2`, `experts = 3`, `k = 2`, `f32`
-logits, renormalized with `eps = 1/4`, `scale = 5/2`, under `RouterOps.exact`):
-`weights = [[5/8, 5/4], [1/2, 3/2]]` and `ids = [[2, 1], [2, 0]]`. -/
+/-- End-to-end `RouterTopk` on the gridded round-loop path (`tokens = 3`, `block = 2`,
+`experts = 3`, `k = 2`, `grid = [2]` with a partial trailing tile, `f32` logits, renormalized with
+`eps = 1/4`, `scale = 5/2`, under `RouterOps.exact`): transposed `[k, tokens]` outputs are
+`weights = [[5/8, 1/2, 3/2], [5/4, 3/2, 1/2]]` and `ids = [[2, 2, 1], [1, 0, 2]]`. -/
 theorem routerTopk_endToEnd (junk : ℕ → ℝ) :
-    ∃ m', routerTopkRun RouterOps.exact .f32 2 3 2 true (1 / 4) (5 / 2) 0 1 2 3
+    ∃ m', routerTopkRun RouterOps.exact .f32 3 2 3 2 true (1 / 4) (5 / 2) 0 1 2 3
         junk routerInitMem = some m' ∧
-      m'.read 2 0 = 5 / 8 ∧ m'.read 2 1 = 5 / 4 ∧ m'.read 2 2 = 1 / 2 ∧ m'.read 2 3 = 3 / 2 ∧
-      m'.read 3 0 = 2 ∧ m'.read 3 1 = 1 ∧ m'.read 3 2 = 2 ∧ m'.read 3 3 = 0 := by
+      m'.read 2 0 = 5 / 8 ∧ m'.read 2 1 = 1 / 2 ∧ m'.read 2 2 = 3 / 2 ∧
+      m'.read 2 3 = 5 / 4 ∧ m'.read 2 4 = 3 / 2 ∧ m'.read 2 5 = 1 / 2 ∧
+      m'.read 3 0 = 2 ∧ m'.read 3 1 = 2 ∧ m'.read 3 2 = 1 ∧
+      m'.read 3 3 = 1 ∧ m'.read 3 4 = 0 ∧ m'.read 3 5 = 2 := by
   obtain ⟨m', hcall, hval, -⟩ :=
-    routerTopk_correct RouterOps.exact .f32 (fun h => by cases h) 2 3 2
-      ⟨by decide, by decide, by decide, fun h => by cases h⟩ true (1 / 4) (5 / 2) 0 1 2 3
+    routerTopk_correct RouterOps.exact .f32 3 2 3 2 (by decide)
+      ⟨by decide, by decide, by decide, by decide⟩ true (1 / 4) (5 / 2) 0 1 2 3
       (by decide) (by decide) (by decide) (by decide) (by decide) junk routerInitMem
-  -- row 0: scores [3/4, 1/2, 1/4], choices [3/4, 1, 5/4]
+  -- token 0: scores [3/4, 1/2, 1/4], choices [3/4, 1, 5/4]
   have r0 := routerRow (fun e : Fin 3 => routerInitMem.read 0 (0 * 3 + e.val))
     (fun e : Fin 3 => routerInitMem.read 1 e.val) ![3 / 4, 1 / 2, 1 / 4] ![3 / 4, 1, 5 / 4]
     (by
@@ -650,15 +657,12 @@ theorem routerTopk_endToEnd (junk : ℕ → ℝ) :
       intro e
       fin_cases e
       · show score RouterOps.exact .f32 (Real.log 3) + 0 = 3 / 4
-        rw [routerScore_log3]
-        norm_num
+        rw [routerScore_log3]; norm_num
       · show score RouterOps.exact .f32 0 + 1 / 2 = 1
-        rw [routerScore_zero]
-        norm_num
+        rw [routerScore_zero]; norm_num
       · show score RouterOps.exact .f32 (-Real.log 3) + 1 = 5 / 4
-        rw [routerScore_negLog3]
-        norm_num)
-  -- row 1: scores [3/4, 1/4, 1/4], choices [3/4, 3/4, 5/4]
+        rw [routerScore_negLog3]; norm_num)
+  -- token 1: scores [3/4, 1/4, 1/4], choices [3/4, 3/4, 5/4]
   have r1 := routerRow (fun e : Fin 3 => routerInitMem.read 0 (1 * 3 + e.val))
     (fun e : Fin 3 => routerInitMem.read 1 e.val) ![3 / 4, 1 / 4, 1 / 4] ![3 / 4, 3 / 4, 5 / 4]
     (by
@@ -669,14 +673,27 @@ theorem routerTopk_endToEnd (junk : ℕ → ℝ) :
       intro e
       fin_cases e
       · show score RouterOps.exact .f32 (Real.log 3) + 0 = 3 / 4
-        rw [routerScore_log3]
-        norm_num
+        rw [routerScore_log3]; norm_num
       · show score RouterOps.exact .f32 (-Real.log 3) + 1 / 2 = 3 / 4
-        rw [routerScore_negLog3]
-        norm_num
+        rw [routerScore_negLog3]; norm_num
       · show score RouterOps.exact .f32 (-Real.log 3) + 1 = 5 / 4
-        rw [routerScore_negLog3]
-        norm_num)
+        rw [routerScore_negLog3]; norm_num)
+  -- token 2 (partial edge tile): scores [1/4, 3/4, 1/4], choices [1/4, 5/4, 5/4]
+  have r2 := routerRow (fun e : Fin 3 => routerInitMem.read 0 (2 * 3 + e.val))
+    (fun e : Fin 3 => routerInitMem.read 1 e.val) ![1 / 4, 3 / 4, 1 / 4] ![1 / 4, 5 / 4, 5 / 4]
+    (by
+      intro e
+      fin_cases e
+      exacts [routerScore_negLog3, routerScore_log3, routerScore_negLog3])
+    (by
+      intro e
+      fin_cases e
+      · show score RouterOps.exact .f32 (-Real.log 3) + 0 = 1 / 4
+        rw [routerScore_negLog3]; norm_num
+      · show score RouterOps.exact .f32 (Real.log 3) + 1 / 2 = 5 / 4
+        rw [routerScore_log3]; norm_num
+      · show score RouterOps.exact .f32 (-Real.log 3) + 1 = 5 / 4
+        rw [routerScore_negLog3]; norm_num)
   have a00 : atRank ![(3 : ℝ) / 4, 1, 5 / 4] 0 = 2 :=
     atRank_eq_of_rank _ (e := 2) (by rw [rank_three]; simp [Before]; norm_num)
   have a01 : atRank ![(3 : ℝ) / 4, 1, 5 / 4] 1 = 1 :=
@@ -685,36 +702,156 @@ theorem routerTopk_endToEnd (junk : ℕ → ℝ) :
     atRank_eq_of_rank _ (e := 2) (by rw [rank_three]; simp [Before]; norm_num)
   have a11 : atRank ![(3 : ℝ) / 4, 3 / 4, 5 / 4] 1 = 0 :=
     atRank_eq_of_rank _ (e := 0) (by rw [rank_three]; simp [Before]; norm_num)
+  have a20 : atRank ![(1 : ℝ) / 4, 5 / 4, 5 / 4] 0 = 1 :=
+    atRank_eq_of_rank _ (e := 1) (by rw [rank_three]; simp [Before]; norm_num)
+  have a21 : atRank ![(1 : ℝ) / 4, 5 / 4, 5 / 4] 1 = 2 :=
+    atRank_eq_of_rank _ (e := 2) (by rw [rank_three]; simp [Before]; norm_num)
   have v00 := hval ⟨0, by decide⟩ ⟨0, by decide⟩
   have v01 := hval ⟨0, by decide⟩ ⟨1, by decide⟩
+  have v02 := hval ⟨0, by decide⟩ ⟨2, by decide⟩
   have v10 := hval ⟨1, by decide⟩ ⟨0, by decide⟩
   have v11 := hval ⟨1, by decide⟩ ⟨1, by decide⟩
-  simp only [(r0 _).1, (r0 _).2, (r1 _).1, (r1 _).2, a00, a01, a10, a11] at v00 v01 v10 v11
-  refine ⟨m', hcall, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · have h := v00.1
-    norm_num [gatherAt] at h
-    exact h
-  · have h := v01.1
-    norm_num [gatherAt] at h
-    exact h
-  · have h := v10.1
-    norm_num [gatherAt] at h
-    exact h
-  · have h := v11.1
-    norm_num [gatherAt] at h
-    exact h
-  · have h := v00.2
-    norm_num at h
-    exact h
-  · have h := v01.2
-    norm_num at h
-    exact h
-  · have h := v10.2
-    norm_num at h
-    exact h
-  · have h := v11.2
-    norm_num at h
-    exact h
+  have v12 := hval ⟨1, by decide⟩ ⟨2, by decide⟩
+  simp only [(r0 _).1, (r0 _).2, (r1 _).1, (r1 _).2, (r2 _).1, (r2 _).2,
+    a00, a01, a10, a11, a20, a21] at v00 v01 v02 v10 v11 v12
+  refine ⟨m', hcall, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · have h := v00.1; norm_num [gatherAt] at h; exact h
+  · have h := v01.1; norm_num [gatherAt] at h; exact h
+  · have h := v02.1; norm_num [gatherAt] at h; exact h
+  · have h := v10.1; norm_num [gatherAt] at h; exact h
+  · have h := v11.1; norm_num [gatherAt] at h; exact h
+  · have h := v12.1; norm_num [gatherAt] at h; exact h
+  · have h := v00.2; norm_num at h; exact h
+  · have h := v01.2; norm_num at h; exact h
+  · have h := v02.2; norm_num at h; exact h
+  · have h := v10.2; norm_num at h; exact h
+  · have h := v11.2; norm_num at h; exact h
+  · have h := v12.2; norm_num at h; exact h
+
+/-- Concrete initial memory for `routerTopk1tok_endToEnd` (`experts = 128`, `k = 2`):
+- `logits` (`0`, `[1, 128]`): expert 1 has `log 3` (score `3/4`), expert 2 has `0` (score `1/2`),
+  every other expert has `-log 3` (score `1/4`);
+- `bias` (`1`, `[128]`): expert 1 has `1/2` (choice `5/4`), expert 2 has `1` (choice `3/2`),
+  every other expert has `0` (choice `1/4`). -/
+private def router1tokInitMem : Mem
+  | 0, 1 => Real.log 3
+  | 0, 2 => 0
+  | 0, _ => -Real.log 3
+  | 1, 1 => 1 / 2
+  | 1, 2 => 1
+  | _, _ => 0
+
+private theorem router1tokInitMem_logits_other {e : ℕ} (h1 : e ≠ 1) (h2 : e ≠ 2) :
+    router1tokInitMem 0 e = -Real.log 3 := by
+  match e with
+  | 0 => rfl
+  | 1 => exact absurd rfl h1
+  | 2 => exact absurd rfl h2
+  | _ + 3 => rfl
+
+private theorem router1tokInitMem_bias_other {e : ℕ} (h1 : e ≠ 1) (h2 : e ≠ 2) :
+    router1tokInitMem 1 e = 0 := by
+  match e with
+  | 0 => rfl
+  | 1 => exact absurd rfl h1
+  | 2 => exact absurd rfl h2
+  | _ + 3 => rfl
+
+open Classical in
+/-- End-to-end `RouterTopk` on the one-token rank path (`experts = 128`, `k = 2`, `f32` logits,
+renormalized with `eps = 1/4`, `scale = 3`, under `RouterOps.exact`): `weights = [1, 3/2]` and
+`ids = [2, 1]`. -/
+theorem routerTopk1tok_endToEnd (junk : ℕ → ℝ) :
+    ∃ m', routerTopk1tokRun RouterOps.exact .f32 128 2 true (1 / 4) 3 0 1 2 3
+        junk router1tokInitMem = some m' ∧
+      m'.read 2 0 = 1 ∧ m'.read 2 1 = 3 / 2 ∧
+      m'.read 3 0 = 2 ∧ m'.read 3 1 = 1 := by
+  obtain ⟨m', hcall, hval, -⟩ :=
+    routerTopk1tok_correct RouterOps.exact .f32 128 2
+      ⟨by decide, by decide, by decide, by decide⟩ true (1 / 4) 3 0 1 2 3
+      (by decide) (by decide) (by decide) (by decide) (by decide) junk router1tokInitMem
+  let s128 : Fin 128 → ℝ := fun e => if e = 1 then 3 / 4 else if e = 2 then 1 / 2 else 1 / 4
+  let c128 : Fin 128 → ℝ := fun e => if e = 1 then 5 / 4 else if e = 2 then 3 / 2 else 1 / 4
+  have h21 : (2 : Fin 128) ≠ 1 := by decide
+  have hs : (fun e : Fin 128 => score RouterOps.exact .f32 (router1tokInitMem.read 0 e.val)) = s128 := by
+    funext e
+    by_cases h1 : e = 1
+    · subst h1
+      simpa [s128, router1tokInitMem, Mem.read] using routerScore_log3
+    · by_cases h2 : e = 2
+      · subst h2
+        simpa [s128, h21, router1tokInitMem, Mem.read] using routerScore_zero
+      · have hv1 : e.val ≠ 1 := fun h => h1 (Fin.ext h)
+        have hv2 : e.val ≠ 2 := fun h => h2 (Fin.ext h)
+        simp only [s128, h1, h2, ↓reduceIte, Mem.read, router1tokInitMem_logits_other hv1 hv2]
+        exact routerScore_negLog3
+  have hc : (fun e : Fin 128 =>
+      Examples.RouterTopk.choice RouterOps.exact .f32 (router1tokInitMem.read 0 e.val)
+        (router1tokInitMem.read 1 e.val)) =
+      c128 := by
+    funext e
+    simp only [Examples.RouterTopk.choice]
+    have hse := congrFun hs e
+    rw [hse]
+    simp only [RouterOps.exact]
+    by_cases h1 : e = 1
+    · subst h1; simp [s128, c128, router1tokInitMem, Mem.read]; norm_num
+    · by_cases h2 : e = 2
+      · subst h2; simp [s128, c128, h21, router1tokInitMem, Mem.read]; norm_num
+      · have hv1 : e.val ≠ 1 := fun h => h1 (Fin.ext h)
+        have hv2 : e.val ≠ 2 := fun h => h2 (Fin.ext h)
+        simp only [s128, c128, h1, h2, ↓reduceIte, Mem.read, router1tokInitMem_bias_other hv1 hv2]
+        norm_num
+  have hr2 : rank c128 2 = 0 := by
+    rw [rank, Finset.card_eq_zero, Finset.filter_eq_empty_iff]
+    intro j _ hbef
+    rcases hbef with hlt | ⟨heq, hjlt⟩
+    · by_cases h1 : j = 1
+      · subst h1; simp [c128, h21] at hlt; norm_num at hlt
+      · by_cases h2 : j = 2
+        · subst h2; exact lt_irrefl _ hlt
+        · simp only [c128, h1, h2, h21, ↓reduceIte] at hlt
+          norm_num at hlt
+    · by_cases h1 : j = 1
+      · subst h1; simp [c128, h21] at heq; norm_num at heq
+      · by_cases h2 : j = 2
+        · subst h2; exact lt_irrefl _ hjlt
+        · simp only [c128, h1, h2, h21, ↓reduceIte] at heq
+          norm_num at heq
+  have hr1 : rank c128 1 = 1 := by
+    have hfilt : (Finset.univ.filter fun j : Fin 128 => Before c128 j 1) = {2} := by
+      ext j
+      simp only [Finset.mem_filter, Finset.mem_univ, true_and, Finset.mem_singleton]
+      constructor
+      · intro hbef
+        by_cases h2 : j = 2
+        · exact h2
+        · exfalso
+          by_cases h1 : j = 1
+          · subst h1; exact before_irrefl c128 1 hbef
+          · rcases hbef with hlt | ⟨heq, _⟩
+            · simp only [c128, h1, h2, ↓reduceIte] at hlt; norm_num at hlt
+            · simp only [c128, h1, h2, ↓reduceIte] at heq; norm_num at heq
+      · rintro rfl
+        left
+        simp [c128, h21]
+        norm_num
+    rw [rank, hfilt, Finset.card_singleton]
+  have a0 : atRank c128 0 = 2 := atRank_eq_of_rank c128 hr2
+  have a1 : atRank c128 1 = 1 := atRank_eq_of_rank c128 hr1
+  have hg2 : gatherAt s128 2 = 1 / 2 := by
+    simp [gatherAt, s128, Fin.ext_iff]
+  have hg1 : gatherAt s128 1 = 3 / 4 := by
+    simp [gatherAt, s128, Fin.ext_iff]
+  have v0 := hval ⟨0, by decide⟩
+  have v1 := hval ⟨1, by decide⟩
+  simp only [mathRow1tok, hs, hc, renormRow1tok, ↓reduceIte] at v0 v1
+  simp only [RouterOps.exact, Fin.sum_univ_two, Fin.val_zero, Fin.val_one, a0, a1, hg2, hg1] at v0 v1
+  refine ⟨m', hcall, ?_, ?_, ?_, ?_⟩
+  · have h := v0.1; norm_num at h; exact h
+  · have h := v1.1; norm_num at h; exact h
+  · have h := v0.2; norm_num at h; exact h
+  · have h := v1.2; norm_num at h; exact h
 
 end RouterTopk
 

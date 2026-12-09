@@ -175,10 +175,16 @@
       "level": "pallas_call",
       "correct": [
         "routerTopk_correct",
-        "routerTopkSpec_correct"
+        "routerTopkSpec_correct",
+        "routerTopk1tok_correct",
+        "routerTopk1tokSpec_correct"
       ],
       "other": [
-        "kernelRow_eq_mathRow",
+        "routerTopk_batch_invariant",
+        "roundCol_eq_mathRow",
+        "rankRow_eq_mathRow1tok",
+        "mathRow_exact_eq_mathRow1tok_exact",
+        "blockTokens_pos",
         "tileBefore_iff",
         "atRank_before_atRank",
         "atRank_before_unselected"
@@ -186,9 +192,9 @@
       "witness": "TpuKernelLean.Tests.EndToEnd.routerTopk_endToEnd",
       "repository": "sgl-project/sglang-torchtpu",
       "ref": "main",
-      "commit": "9836f74c7ae127d763d8766e655086d084ea0b99",
+      "commit": "94eb03b7152870d90c076f020b86c849650c5fad",
       "path": "sglang_tpu/kernels/router_topk.py",
-      "blob_sha": "c2c382c9c1bee341f08f893b237ac07cdd3de220",
+      "blob_sha": "0b4cc1782e4b24af3cf1acbb10d7ba2074de676f",
       "functions": [
         "_topk_kernel",
         "_topk_kernel_1tok",
@@ -197,9 +203,10 @@
       "not_modelled": [
         "the torch op registration and biased_topk_impl dispatch (sglang_tpu/moe/router_topk_tpu.py)",
         "bias.reshape(experts).astype(float32) before the pallas_call (the bias buffer holds f32 values)",
-        "vmem_limit_bytes and allow_input_fusion (performance hints)"
+        "weights.T, ids.T transpose outside the round pallas_call (the round theorems are stated on [k, tokens] outputs)",
+        "_vmem_limit, vmem_limit_bytes, and allow_input_fusion (compiler/performance hints)"
       ],
-      "note": "The TPU kernel benchmark (moe_router_topk_decode) vendors this file at the same commit. All three code paths of _topk_kernel are modelled: the one-token rank path, the bf16 packed-key rounds and the plain rounds."
+      "note": "Re-verified after upstream PR #2264 (token-tiled parallel grid). Models both pallas_calls dispatched by router_topk_jax: _topk_kernel (parallel token-tiled grid with edge blocks, f32 expert iota exact for experts <= 2^24, sequential total + w and w * (scale / (total + eps)) renormalization, transposed [k, tokens] HBM outputs) and _topk_kernel_1tok (single-token rank path, [1, k] outputs, w / (sum + eps) * scale renormalization)."
     },
     "jaxbench_gemm": {
       "lean_module": "TpuKernelLean.Examples.JaxbenchGemm",
